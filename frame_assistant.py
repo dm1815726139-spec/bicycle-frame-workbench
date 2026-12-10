@@ -128,7 +128,7 @@ class MalformedToolReply(RuntimeError):
     """The official provider rejected the model's tool-argument JSON."""
 
 
-def _stream_events(process, stop, post, key, timeout, receipt, trace=None):
+def _stream_events(process, stop, post, key, timeout, receipt, trace=None, live_file=None):
     lines = queue.Queue()
     tail = bytearray()
     def read_out():
@@ -176,8 +176,11 @@ def _stream_events(process, stop, post, key, timeout, receipt, trace=None):
             raise RuntimeError(f"等待{stage}超时，连续 {limit:g} 秒未收到进度。")
     def report_build():
         changed=[]
-        for tag, file in (("workflow",receipt.with_name("workflow.json")),("built",receipt),
-                          ("verified",receipt.with_name("verified.json"))):
+        targets=[("workflow",receipt.with_name("workflow.json")),("built",receipt),
+                 ("verified",receipt.with_name("verified.json"))]
+        if live_file is not None:
+            targets.append(("build_step",live_file))
+        for tag, file in targets:
             try:
                 stamp=file.stat().st_mtime_ns
             except FileNotFoundError:
@@ -185,8 +188,13 @@ def _stream_events(process, stop, post, key, timeout, receipt, trace=None):
             if stamp!=last_receipts.get(tag):
                 changed.append((stamp,tag,file))
         for stamp,tag,file in sorted(changed,key=lambda item:item[0]):
-            post(tag,json.loads(file.read_bytes()))
-            progress(tag)
+            try:
+                payload=json.loads(file.read_bytes())
+            except (OSError, ValueError):
+                continue
+            post(tag,payload)
+            if tag!="build_step":
+                progress(tag)
             last_receipts[tag]=stamp
     try:
         while True:
@@ -319,7 +327,8 @@ def _harness_attempt(prompt, directory, binding, provider, post, stop, context, 
                         trace("resume_malformed",{"attempt":resume_count})
                     trace("launch",{})
                     return _stream_events(process, stop, post, provider.api_key, provider.timeout,
-                                          context_file.with_name("built.json"),trace)
+                                          context_file.with_name("built.json"),trace,
+                                          live_file=(Path(context["output_dir"])/"live_build.json") if context.get("output_dir") else None)
                 finally:
                     if close_job:
                         close_job()
@@ -333,7 +342,8 @@ def _harness_attempt(prompt, directory, binding, provider, post, stop, context, 
 
 def _projection_followup(audit):
     projection=audit.get("projection_review") or {}
-    markers=[r for r in projection.get("physical_markers",[]) if r["status"] in ("missing","mismatch")]
+    markers=[r for r in projection.get("physical_markers",[]) if r["status"] in ("missing","mismatch")
+             or (r["id"].startswith("aux-plane-") and r["status"]=="unresolved")]
     findings=sorted(projection.get("findings",[]),key=lambda row:
                     row.get("isolated_projection",{}).get("status")=="matched_in_isolation")
     if markers or findings:
@@ -346,9 +356,17 @@ def _projection_followup(audit):
             locations.append(f"{label} {row['id']}（X {loc[0]:g}、Z {loc[1]:g} mm，"
                              f"{'、'.join(refs[:4] or row.get('parts',[])[:3]) or '已配准侧视'}）")
         if locations:
+            has_closed=any(r.get("geometry")=="closed_source_contour" for r in findings[:5])
+            closed_hint=(" 发现侧视原图存在未建的闭合轮廓（如座口夹紧耳板、凸台或支架），请核对 "
+                         "inspect_frame_details(plan_sha256='current') 返回的 uncovered_closed_details，"
+                         "结合孔轴和宿主管径，用 profile_extrusions（支持 placement:{thickness_mm,y_offset_mm,reason}）"
+                         "或 cad_programs 补建确属真实局部件的结构（缺少横向厚度时取最少可修订假设并写入 assumptions）。"
+                         if has_closed else "")
             return ("请沿本图回投差异定位原图和 STEP："+"；".join(locations)+"。"
-                    "用 inspect_frame_details(family=projection) 分页查看图元与实测。先处理实体复测确认的缺项。若 isolated_projection 列出完整重合的零件，先核对遮挡；其余线段再查变截面、简化画法和视图归属。"
-                    "有图证的修订后重新构建、verify_frame 并复查原站位。缺少关键尺寸或视向时，写明该处未决依据。")
+                    "用 inspect_frame_details(family=projection) 分页查看图元与实测。独立视图须按该项 plane 的局部平面核对。"
+                    "先处理实体复测确认的缺项。若 isolated_projection 列出完整重合的零件，先核对遮挡；其余线段再查变截面、简化画法和视图归属。"
+                    +closed_hint
+                    +"有图证的修订后重新构建、verify_frame 并复查原站位。缺少关键尺寸或视向时，写明该处未决依据。")
     return None
 
 
@@ -388,7 +406,8 @@ def _engineering_followup(answer,receipts):
                     "其余暂缓项在 method_decisions 记 candidate_id 和图上冲突的原因。"
                     "同时复查已有几何的超差和未经审阅的其他图证，再报告当前 STEP 的实测结果。"+hints)
         discrepancies=[c for c in audit.get("checks",[])
-                       if c.get("status") in ("missing","mismatch")]
+                       if c.get("status") in ("missing","mismatch")
+                       or (c.get('status')=='unresolved' and str(c.get('id','')).startswith('source-section-'))]
         coverage=audit.get("source_coverage") or {}
         source_rows=coverage.get("items",[])
         pending=[row["id"] for row in source_rows if row.get("status")=="unreviewed" and row.get("id")]
@@ -411,8 +430,20 @@ def _engineering_followup(answer,receipts):
                      "已说明缺少位置或尺寸的项可保留，报告具体缺少的证据。")
         if discrepancies or verification.get("feature_review"):
             items="、".join(str(c.get("id") or c.get("label")) for c in discrepancies[:12])
+            has_source_section=any(str(c.get("id","")).startswith("source-section-") for c in discrepancies)
+            wall_hint=("其中 source-section 项表明主梁/斜撑尚未按原图真实双壁构造变截面；"
+                       "请查全每侧连续相连的真实外壁段（含端部延续段），用 submit_frame_plan 的 "
+                       "side_walls:{first:[...],second:[...]} 修订并重建，同时核对 "
+                       "inspect_frame_details(plan_sha256='current') 返回的 uncovered_closed_details，"
+                       "将确属真实局部件的耳板、夹紧件或支架通过 profile_extrusions 或 cad_programs 补建。"
+                       if has_source_section else "")
+            identity_review=("先重新读取这些局部视图的图元、用料和跨视图对应，确认是否为已有零件的另一投影。"
+                             "不能把视图直接拉伸为额外板件，也不能凭连通就认定装配正确。"
+                             "撤销错误解释时仍须保留原图未决义务。"
+                             if any(str(c.get("id","")).startswith("program-") for c in discrepancies) else "")
             return ("请核对上一轮 STEP 反查中的漏建、超差和未说明的附件取舍。"
                     +(f"当前需要复核的检查为 {items}。" if items else "")
+                    +wall_hint+identity_review
                     +"原图依据支持修正时，修订方案、构建并回读。若是视图冲突或装配细节仍待确认，"
                     "保留当前实体，报告图元、实测偏差和具体缺少的依据。")
     elif (re.search(r"我[将会先]|接下来|先调用|马上|稍后",answer) and
@@ -451,11 +482,15 @@ def harness_turn(prompt, directory, binding, settings, key, post, stop, *, conte
     repairs=0
     detail_requests=set()
     malformed_resume=0
+    turn_started=time.monotonic()
     while True:
         try:
             answer=_harness_attempt(prompt,directory,binding,provider,observe,stop,context,malformed_resume)
             context = {k: v for k, v in context.items() if k != "images"}
-            if (len(detail_requests)<3 and binding and context.get("detail_workflow")=="build_and_audit"
+            elapsed=time.monotonic()-turn_started
+            has_verified=bool(received.get("verified",{}).get("verified",{}).get("valid"))
+            within_budget=(not has_verified) or elapsed<330
+            if (len(detail_requests)<2 and within_budget and binding and context.get("detail_workflow")=="build_and_audit"
                     and agent_led_context(context) and not stop.is_set()):
                 next_request=_detail_followup(answer,received)
                 if next_request and next_request not in detail_requests:

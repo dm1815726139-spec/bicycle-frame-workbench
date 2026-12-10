@@ -13,6 +13,12 @@ CONTOUR = {"type":"array","items":REFERENCE,"minItems":1,"maxItems":96}
 PROFILE_EXTRUSION_SCHEMA = {
     "type":"object","additionalProperties":False,
     "properties":{
+        "placement":{"type":"object","additionalProperties":False,
+                     "properties":{"thickness_mm":{"type":"number","exclusiveMinimum":0},
+                                   "y_offset_mm":{"type":"number"},
+                                   "reason":{"type":"string","minLength":1,"maxLength":600}},
+                     "required":["thickness_mm","y_offset_mm","reason"],
+                     "description":"可选的模型解释横向位置和厚度，单位mm。用于原图可定轮廓但没有独立端视的附件；该定位始终标为待核，不能冒充独立图证。与axis/span定位二选一。"},
         "name":{"type":"string","minLength":1,"maxLength":80},
         "outline":CONTOUR,
         "holes":{"type":"array","items":CONTOUR,"maxItems":16},
@@ -25,10 +31,13 @@ PROFILE_EXTRUSION_SCHEMA = {
                         "description":"从 datum_end 沿轴看，纸面哪侧对应骑手左侧（+Y）。"},
         "hand_labels":{"type":"array","items":REFERENCE,"minItems":2,"maxItems":2,
                        "description":"可选。辅助视图标出左、右侧的两个独立文字句柄，顺序为 L、R。"},
+        "reads_as":{"type":"string","enum":["round_tube","plate","other"],
+                    "description":"当所选轮廓呈等距双壁带（间距恒定、无孔、壁线占周长主导）时必填，用来说明按圆管还是板材理解。"},
         "reason":{"type":"string","minLength":1,"maxLength":600}
     },
-    "required":["name","outline","holes","span","axis","datum","datum_end","station_direction","left_in_view","reason"],
+    "required":["name","outline","holes","reason"],
     "description":"任意命名的横向等厚构件。主侧视闭合外边界和贯孔用可见原图 LINE/ARC/CIRCLE/多段线；"
+                  "若轮廓是间距等于外径的两条壁线（本图把圆管画成双壁），先按圆管判断，确需按板材时用 reads_as 说明；"
                   "ref 是句柄或 句柄@occurrence（从0）。轮廓中的多段线引用自动代表当前放置的整条线。"
                   "辅助视图以中面中心线端点对应 datum 定位，span 的站位须与该构件重合；reason 说明视图配准、厚度和安装侧的图证。"
 }
@@ -68,7 +77,8 @@ def _mm(edges, side):
     origin=side["origin_drawing_xy"]
     sx=side["x_sign"]*side["drawing_unit_to_mm"]
     sz=side["z_sign"]*side["drawing_unit_to_mm"]
-    return [{key:[(p[0]-origin[0])*sx,(p[1]-origin[1])*sz] for key,p in edge.items()} for edge in edges]
+    return [{key:([(p[0]-origin[0])*sx,(p[1]-origin[1])*sz] if isinstance(p,(list,tuple)) else p)
+             for key,p in edge.items()} for edge in edges]
 
 
 def _to_edges(row):
@@ -258,6 +268,33 @@ def _resolve(lookup,side,p):
                      for a in _points(loops[0]) for k in (0,1)),"轮廓超出模型已配准侧视包络；请显式选择侧视边界。")
     outer=_points(loops[0])
     _require(all(_inside(q,outer) for hole in loops[1:] for q in _points(hole)),"内孔不在所选外环内部。")
+    if 'placement' in p:
+        _require(not any(key in p for key in ('axis','span','datum','datum_end','station_direction','left_in_view','hand_labels')),
+                 '解释定位与独立辅助视图定位不能混用。')
+        thickness=p['placement']['thickness_mm'];offset=p['placement']['y_offset_mm']
+        _require(math.isfinite(thickness) and math.isfinite(offset),'横向位置及厚度须为有限数值。')
+        from frame_tube_reading import require_reading
+        known=[(key,value) for key,value in (side.get('dimensions') or {}).items()
+               if isinstance(value,(int,float)) and any(tag in key for tag in ('od','width','height','dia','bore'))]
+        reading=require_reading(p,_mm([{**edge,'handle':row['handle']} for row,role in zip(source_rows,row_roles)
+                                      if role=='outline' for edge in _to_edges(row)],side),
+                                thickness_mm=thickness,holes=len(loops)-1,known=known)
+        refs=[{'handle':r['handle'],'occurrence':r['occurrence'],'role':role,
+               'placement':[{'handle':h,'row':row,'column':col} for h,row,col in _scope(r)]}
+              for r,role in zip(source_rows,row_roles)]
+        item={'name':p['name'],'kind':'side_profile_extrusion','outer':loops[0],'holes':loops[1:],
+              'y_min_mm':offset-thickness/2,'y_max_mm':offset+thickness/2,'thickness_mm':thickness,
+              'station_mm':sum(q[0] for q in outer)/len(outer),'reason':p['reason'],
+              'handles':list(dict.fromkeys(r['handle'] for r in refs)),'source_refs':refs,
+              'registration':{'lateral_basis':'model_interpreted','placement':p['placement'],
+                              'thickness_basis':'model_interpreted'},
+              'assumptions':['附件厚度与横向站位为模型解释，须核对装配。'+p['placement']['reason']]}
+        if reading:
+            item['tube_reading']=reading
+            item['assumptions'].append('轮廓呈等距双壁带，已按 reads_as=' + reading['chosen'] + ' 判读。')
+        return item
+    _require(all(key in p for key in ('axis','span','datum','datum_end','station_direction','left_in_view')),
+             '请提供完整辅助视图定位，或显式placement解释厚度与横向位置。')
     axis,=_select(lookup,p["axis"]); span,=_select(lookup,p["span"])
     _require(id(axis) not in selected and id(span) not in selected and axis is not span,
              "厚度与横向定位需要独立于主视轮廓的辅助视图。")

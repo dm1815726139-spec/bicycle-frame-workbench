@@ -5,7 +5,7 @@ import re
 import numpy as np
 
 from frame_drawing_evidence import query_geometry
-from frame_agent_evidence import dimensioned_diameter_tuple,section_extent_pairs
+from frame_agent_evidence import _edge_style,dimensioned_diameter_tuple,section_extent_pairs
 from frame_drawing_guide import POINTS, ROLES
 from frame_units import CAD_UNITS, drawing_unit_info
 from frame_route_witness import RouteWitness
@@ -48,10 +48,17 @@ _PROFILE = _obj({"stock_text":_ENT,"oval_text":_ENT,"oval_side_height":_enum("fi
 _LANDMARKS = ("bb","rear_axle","head_bottom","head_top","seat_bottom","seat_top")
 _END_REFS = _obj({"handles":_arr(_ENT,2,12),"reason":_TEXT},["handles","reason"])
 _MEMBER = _obj({"name":_TEXT,"role":_enum(*ROLES),"section":_enum("top","down","brace","curved","chainstay","seatstay"),
+               "y_offset_mm":{"type":"number","description":"相对车架中面的横向位置，单位mm，正向沿模型Y。须在interpretation解释来源。"},
+               "standalone":{"type":"boolean","description":"独立附件管，不按车架节点管自动裁切宿主。交叠与装配仍须独立核查。"},
+               "side_walls":_obj({"first":_arr(_ENT,1,48),"second":_arr(_ENT,1,48)},['first','second'],
+                   '可选的两侧成形外壁。各自按可见 LINE/ARC 图元选择，工具实测逐站高度与中线，按已选横宽放样。仅主梁或撑杆可用。'),
                "segments":_arr(_SEGMENT,1,16),"profile":_PROFILE,"interpretation":_TEXT},
               ["name","role","section","segments","profile","interpretation"])
 _UNITS = CAD_UNITS
 AGENT_TOOL_SCHEMA = _obj({
+    "assembly_cuts":_arr(_obj({'target':_TEXT,'tool':_TEXT,'use_outer_envelope':{'type':'boolean'},
+                              'handles':_arr(_ENT,1,24),'reason':_TEXT},['target','tool','handles','reason'],
+        '由模型按图选择宿主开孔：target/tool 为 base-head/base-seat/base-bb、member-N 或 profile-N。use_outer_envelope 可用管外包络开安装孔。原件均保留。'),0,32),
     "topology_reasoning":dict(_TEXT,description="请用中文说明你如何区分侧视和辅助视图、节点、主梁及其他支撑。"),
     "landmarks":_obj({k:_POINT for k in _LANDMARKS},_LANDMARKS),
     "end_evidence":_obj({"seat":_END_REFS,"head":_END_REFS},
@@ -133,7 +140,7 @@ def _handles(value):
         for key,item in value.items():
             if key in ("handle","units_text","revision_text","stock_text","oval_text"):
                 yield (item if isinstance(item,str) else item["handle"]).upper()
-            elif key in ("handles","intersection"):
+            elif key in ("handles","intersection","first","second"):
                 for ref in item:
                     yield (ref if isinstance(ref,str) else ref["handle"]).upper()
             else:
@@ -187,6 +194,7 @@ _HEAD=re.compile(r"[ØΦφ?⌀]\s*"+_N+r"\s*[*×X]\s*[ØΦφ?⌀]\s*"+_N+r"\s*[*
 
 class _Sources:
     def __init__(self,path,proposal,unit_info):
+        self.path=path
         handles=list(dict.fromkeys(_handles(proposal)))
         self.by_handle={h:[] for h in handles}
         self.used=set()
@@ -208,6 +216,9 @@ class _Sources:
                f"方案的 drawing_units 与已核实的单位 {self.units}（{self.unit_source}）冲突。请按该单位提交。")
         if self.unit_source=="drawing_note":
             self.used.add(unit_info["note_handles"][self.units].upper())
+        elif self.unit_source=="drawing_value_unit":
+            for witness in unit_info.get("value_witnesses",[])[:2]:
+                self.used.add(str(witness["handle"]).upper())
         self.bounds=proposal.get("view_bounds")
         if self.bounds:
             x,y,h,k=self.bounds
@@ -375,6 +386,12 @@ def _segment(src,s):
         n=1 if kind=="centerline" else 2
         _check("points" not in s and len(s.get("handles",[]))==n,f"{kind} 需要 {n} 个叶图元句柄。")
         rows=[src.row(ref) for ref in s["handles"]]
+        for row in rows:
+            role=_edge_style(row)
+            _check(role!="annotation",
+                   f"图元 {row['handle']} 是标注、引线或投影构造图元，不能作为构件路径。请查找有实体轮廓佐证的轴线。")
+            if n==2:
+                _check(role=="edge",f"图元 {row['handle']} 不是可见实体边，不能用于成对轮廓。")
         if n==2:
             points,gap=_pair(*rows)
             _check(gap*src.scale>.05,"两轮廓间距为零或过小。")
@@ -816,6 +833,20 @@ def resolve_model_plan(path,proposal,*,unit_info=None,bb_outer_mm=None):
         output={"name":name,"role":role,"section":section,"path":[_arr2(p) for p in pts],
                 **values,"handles":list(dict.fromkeys(handles)),"interpretation":m["interpretation"],
                 "profile_evidence":m["profile"]}
+        if 'y_offset_mm' in m or m.get('standalone'):
+            output.update(y_offset_mm=m.get('y_offset_mm',0.),standalone=m.get('standalone',False))
+            note=f"{name}：模型选择横向位置 {m.get('y_offset_mm',0.):g} mm，独立附件={bool(m.get('standalone'))}。须复核安装位置和交叠。"
+            notes.append(note);pending.append(note)
+        if m.get('side_walls'):
+            _check(role in ('main','brace'),'成形外壁放样目前支持主梁或撑杆。')
+            from frame_wall_lofts import resolve_wall_stations
+            formed=resolve_wall_stations(src,m,pts,origin,sign,w,values['wall_mm'])
+            output['formed_wall_sections']=formed
+            output['path']=[row['center_xz_mm'] for row in formed['stations']]
+            output['section_orientation_check']={'status':'supported','basis':'model_selected_visible_side_walls'}
+            notes.extend(f"{name}：{note}" for note in formed['limitations'])
+            if max(formed['trimmed_axis_ends_mm'])>.1:
+                notes.append(f"{name}：路径两端超出实测管壁的部分为 {formed['trimmed_axis_ends_mm']} mm，放样仅覆盖原图双壁连续范围。")
         if (role in ("main","brace") and len(spans)>1 and any(len(span)>2 for span in spans)
                 and all(s["kind"] in ("centerline","paired_contours") for s in m["segments"])):
             # The model chose these entities and their order. Preserve where each
@@ -842,6 +873,8 @@ def resolve_model_plan(path,proposal,*,unit_info=None,bb_outer_mm=None):
         return origin+p*np.array([sign,1.])/src.scale
     supports=[[lm["head_bottom"],lm["head_top"]],[lm["seat_bottom"],lm["seat_top"]],[lm["bb"],lm["bb"]]]
     for i,(pts,margin,role) in enumerate(profiles):
+        if proposal['members'][i].get('standalone'):
+            continue
         if role=="seatstay" and _dist_to_path(pts[0],supports[1])>margin*2:
             # A split-seat frame can carry both upper stays on a separate strut.
             # The submitted finite support path and both sections bound this side-view check.
@@ -866,6 +899,10 @@ def resolve_model_plan(path,proposal,*,unit_info=None,bb_outer_mm=None):
                 finished_ends.append(dict(member=members[i]["name"],end_xz_mm=_arr2(endpoint),**end))
             _check(finished or min(_dist_to_path(endpoint,p) for p in paths)<=max(8.,margin*1.25),
                    f"{members[i]['name']} 的端点无法连接已选车架节点或另一根管。")
+    for cut in proposal.get('assembly_cuts',[]):
+        _check(cut['target']!=cut['tool'],'宿主与切削工具不能是同一件。')
+        for ref in cut['handles']:
+            src.row(ref)
     meta={"source_handles":sorted(src.used),"units":src.units,"drawing_unit_to_mm":src.scale,"unit_source":src.unit_source,
           "revision":proposal.get("revision"),"view_bounds":src.bounds,"pending_confirmation":list(dict.fromkeys(pending)),
           "topology_reasoning":proposal["topology_reasoning"]}
@@ -875,4 +912,5 @@ def resolve_model_plan(path,proposal,*,unit_info=None,bb_outer_mm=None):
     return {"origin_drawing_xy":_arr2(origin),"x_sign":sign,"z_sign":1,"drawing_unit_to_mm":src.scale,
             "lateral_axis":"positive_y_rider_left",
             "landmarks":{k:_arr2(v) for k,v in lm.items()},"members":members,
+            "assembly_cuts":proposal.get('assembly_cuts',[]),
             "dimensions":{k:round(v,6) for k,v in dims.items()},"evidence":evidence,"assumptions":list(dict.fromkeys(notes))},meta

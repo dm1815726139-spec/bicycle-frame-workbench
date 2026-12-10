@@ -3,7 +3,7 @@ import math
 import re
 from collections import Counter, defaultdict
 
-from frame_agent_evidence import drawing_snapshot,section_extent_pairs
+from frame_agent_evidence import _edge_style,drawing_snapshot,section_extent_pairs
 
 
 def _object(properties,required=()):
@@ -228,8 +228,7 @@ def _card_group(items,limit,offset):
 
 
 def _is_visible_edge(row):
-    style=(row.get("effective_linetype","")+" "+row.get("effective_layer","")).upper()
-    return not any(s in style for s in ("CENTER","CENTRE","ISO04W","中心","HIDDEN","DASH","PHANTOM"))
+    return _edge_style(row)=="edge"
 
 
 def _axis_tangent(row,end):

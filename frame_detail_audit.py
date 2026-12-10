@@ -790,6 +790,18 @@ def _execute(dxf,folder,source_sha,feature_items,project_outline=False,unit_reso
         objects=[obj for obj in doc.Objects if obj.TypeId=='Part::Feature' and obj.Shape.Solids]
         if not objects: raise ValueError('STEP 重新打开后没有实体。')
         cyls=_cylinders(objects); side=plan.get('side') or {}; checks=[]
+        if plan.get('cad_programs'):
+            from frame_cad_programs import audit_programs
+            checks.extend(audit_programs(plan['cad_programs'],objects,dxf=dxf))
+        independent=[(i,m) for i,m in enumerate(side.get('members',[]),1) if m.get('standalone')]
+        if independent:
+            from frame_profile_extrusions_cad import _profile_interference
+            solids=[(obj.Label,solid) for obj in objects for solid in obj.Shape.Solids]
+            for i,member in independent:
+                label=f"{i:02d} {member['name']}"
+                matches=[j for j,(name,_) in enumerate(solids) if name==label]
+                check={'id':f'standalone-{i}','label':label,'handles':member.get('handles',[])}
+                checks.append(_profile_interference(check,matches[0] if len(matches)==1 else None,solids))
         if decision.get("workflow") and proposal.get("members"):
             from frame_member_readback import audit_member_sections
             checks.extend(audit_member_sections(plan,objects))
@@ -850,7 +862,7 @@ def _execute(dxf,folder,source_sha,feature_items,project_outline=False,unit_reso
         if project_outline:
             from frame_projection_compare import audit_side_projection
             from frame_projection_holes import audit_projection_holes
-            from frame_projection_aux import audit_registered_plates
+            from frame_projection_aux import audit_registered_plates, audit_registered_routes
             projection=audit_side_projection(dxf,plan,objects)
             landmarks_ok=registered and (not revision or has_view or placed_axle)
             measured=[]
@@ -860,6 +872,16 @@ def _execute(dxf,folder,source_sha,feature_items,project_outline=False,unit_reso
                 if not revision or has_view:
                     from frame_eye_links_cad import audit_projected_eye_links
                     measured.extend(audit_projected_eye_links(dxf,side,objects))
+            if auxiliary_registered:
+                measured.extend(audit_registered_routes(dxf,side,plan['sections'],objects,unit_resolution))
+            for index,member in enumerate(side.get('members',[]),1):
+                orientation=member.get('section_orientation_check',{})
+                if orientation.get('status')=='review':
+                    checks.append(_check(f'source-section-{index}',f"{member['name']} 原图壁线与成形截面",
+                                         member.get('handles',[]),'unresolved',
+                                         reason='本构件的宽高不能由原图多个站位的两侧实线独立确认，'
+                                                '实际成形边界与管端仍需复核。',
+                                         action='检查两侧实线、端面和横截面。分段或变截面应分别引用原图依据。'))
             checks.extend(measured)
             projection["physical_markers"]=[]
             for item in measured:
@@ -868,7 +890,7 @@ def _execute(dxf,folder,source_sha,feature_items,project_outline=False,unit_reso
                     projection["physical_markers"].append({
                         "id":item["id"],"label":item["label"],"status":item["status"],"reason":item.get("reason",""),
                         "location_xz_mm":point,"handles":item.get("handles",[]),
-                        "view":"auxiliary" if item["id"].startswith("aux-plate-") else "side"})
+                        "view":"auxiliary" if item["id"].startswith(("aux-plate-","aux-plane-")) else "side"})
             actual=projection.get("status")
             checks.append(_check("side-reprojection","原图与 STEP 可见轮廓双向回投",[],
                                  "matched" if actual=="matched" else "unresolved",
@@ -900,7 +922,15 @@ def _execute(dxf,folder,source_sha,feature_items,project_outline=False,unit_reso
             if check.get('status')=='missing': facts.append('源图候选有几何依据，STEP 在给定位置未检出相符特征。')
             if facts: check['reason']='，'.join(facts)
     totals=Counter(c['status'] for c in checks)
+    blockers=[{'id':c['id'],'status':c['status'],'reason':c.get('reason','')}
+              for c in checks if c['status'] in ('missing','mismatch')
+              or (c['status']=='unresolved' and (c['id'].startswith(('source-section-','side-reprojection','aux-plane-','standalone-','program-'))
+                                               or c['id'].endswith('-interference')))]
+    conformance={'status':'requires_revision' if blockers else 'within_assessed_scope',
+                 'blockers':blockers,
+                 'scope':'基础参数和实体连通通过仅代表构造有效。原图外形、管端和独立视图须分别核查。'}
     return dict(source_sha256=source_sha,plan_sha256=key,step_sha256=sha,decoded_dxf_sha256=_digest(dxf),
+                conformance=conformance,
                 **({"projection_review":projection} if projection is not None else {}),
                 counts={s:totals[s] for s in ('matched','missing','mismatch','unresolved')},checks=checks,
                 scope='基于已注册的侧视和候选详图，独立重新打开 STEP 量测。轮廓投影含可见和被遮挡的边，不构成全图覆盖率。')

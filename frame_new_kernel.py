@@ -6,6 +6,7 @@ Run build and verify in separate FreeCAD Python processes.
 """
 import argparse
 from bisect import bisect_right
+import copy
 import hashlib
 import json
 import math
@@ -17,6 +18,72 @@ import Part
 
 import cad_kernel as cad
 import frame_fittings_cad as fittings
+from frame_build_trace import Trace
+
+
+class _StepRecorder:
+    """Record deduplicated per-stage 3D meshes so the workbench can stream and replay modeling steps."""
+
+    def __init__(self, live_file=None):
+        self.live_file = Path(live_file) if live_file else None
+        self.trace = Trace()
+        self.meshes = {}
+        self.steps = []
+        self._by_name = {}
+        self._shape_key = {}
+        self._next_id = 0
+
+    def _register(self, name, shape, force=False):
+        if not force and name in self._by_name:
+            return self._by_name[name]
+        try:
+            mesh = cad._mesh_part(name, shape, 0.45, 0.35)
+        except Exception:
+            return self._by_name.get(name)
+        mid = str(self._next_id)
+        self._next_id += 1
+        self.meshes[mid] = mesh
+        self._by_name[name] = mid
+        return mid
+
+    def record(self, stage, title, detail, parts, active_part="", force_names=()):
+        forced = set(force_names)
+        mesh_ids = []
+        for name, shape in parts:
+            if shape is None or shape.isNull() or not shape.Solids:
+                continue
+            mid = self._register(name, shape, force=(name in forced))
+            if mid is not None:
+                mesh_ids.append(mid)
+        if not mesh_ids:
+            return
+        event = self.trace.emit(stage, f"{title} · {detail}" if detail else title, active_part=active_part)
+        step = {
+            "index": len(self.steps) + 1,
+            "stage": stage,
+            "title": title,
+            "detail": detail,
+            "active_part": active_part,
+            "mesh_ids": mesh_ids,
+            "t": event["t"],
+        }
+        self.steps.append(step)
+        if self.live_file is not None:
+            payload = {
+                "unit": "mm",
+                "step": {k: v for k, v in step.items() if k != "mesh_ids"},
+                "parts": [self.meshes[mid] for mid in mesh_ids if mid in self.meshes],
+            }
+            try:
+                self.live_file.parent.mkdir(parents=True, exist_ok=True)
+                tmp = self.live_file.with_suffix(".json.tmp")
+                tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+                tmp.replace(self.live_file)
+            except OSError:
+                pass
+
+    def export(self):
+        return {"version": 1, "unit": "mm", "meshes": self.meshes, "steps": self.steps}
 
 
 EDITABLE = ("head_length", "head_od", "head_id", "bb_width", "bb_od", "bb_id",
@@ -143,13 +210,29 @@ def profile_shape(plan, y, params, notes):
                 if gap>.05:
                     raise ValueError(f"Rear dropout contour has an open {gap:.3g} mm gap")
                 nodes.append((a+ends[i-1])*.5)
-            segments=[]
+            # Collapse DXF rounding micro-segments (< 0.02 mm) that trigger OCC BOPAlgo TooSmallEdge.
+            kept=[]
             for i,edge in enumerate(edges):
                 a,b=nodes[i],nodes[(i+1)%len(nodes)]
+                if (b-a).Length<.02 and ("mid" not in edge or (point(edge["mid"])-a).Length<.02):
+                    continue
+                kept.append((a,b,edge))
+            if len(kept)<2:
+                raise ValueError("Rear dropout edge trace collapsed")
+            segments=[]
+            for idx,(a,b,edge) in enumerate(kept):
+                p0=kept[idx-1][1] if (a-kept[idx-1][1]).Length<.05 else a
+                p1=b
+                if (p1-p0).Length<1e-4:
+                    continue
                 if "mid" in edge:
-                    segments.append(Part.Arc(a,point(edge["mid"]),b).toShape())
+                    m=point(edge["mid"])
+                    if (m-p0).Length>1e-3 and (m-p1).Length>1e-3:
+                        segments.append(Part.Arc(p0,m,p1).toShape())
+                    else:
+                        segments.append(Part.makeLine(p0,p1))
                 else:
-                    segments.append(Part.makeLine(a,b))
+                    segments.append(Part.makeLine(p0,p1))
             wire=Part.Wire(segments)
             if not wire.isClosed():
                 raise ValueError("Rear dropout edge trace is not closed")
@@ -174,9 +257,18 @@ def profile_shape(plan, y, params, notes):
              (x+r,z+4*r),(x-2.4*r,z+2.8*r)]
     plate=cad.plate_xz(outline,y,thickness)
     bore=cad.solid_cylinder((x,y-1,z),(x,y+thickness+1,z),2*r)
-    opening=Part.makeBox(4*r,thickness+2,2*r,App.Vector(x-4*r,y-1,z-r))
+    # The slot must meet the axle bore, but a cutter whose end face lands exactly
+    # on the bore centre and whose height equals the bore diameter is tangent at
+    # two points. OCC returns "BOPAlgo TooSmallEdge" for that zero-length edge.
+    # Stop the box short of the centre and make it clearly taller than the bore,
+    # so the two cutter boundaries cross instead of touching.
+    opening=Part.makeBox(3.65*r,thickness+2,2*r+2.,App.Vector(x-4*r,y-1,z-r-1.))
     notes.append("尾片外廓及轴槽朝向为按图上轴位和槽宽构造的近似。")
-    return cad.cut(plate,bore,opening)
+    try:
+        return cad.cut(plate,bore,opening)
+    except ValueError as exc:
+        notes.append(f"尾片轴槽未能按槽宽切出（{exc}），保留无槽板形，轴位与板厚仍按图。")
+        return cad.cut(plate,bore)
 
 
 def _interpolate(stations, f):
@@ -329,7 +421,7 @@ def attaches_to_midspan(endpoints, path, radius):
     return False
 
 
-def assemble(plan, params):
+def assemble(plan, params, recorder=None):
     lm=plan["side"]["landmarks"]
     bb=xz(lm["bb"])
     bottom=xz(lm["head_bottom"])
@@ -342,7 +434,15 @@ def assemble(plan, params):
     bb_cut=cad.solid_cylinder(bb_left,bb_right,params["bb_od"])
     notes=[]
     head=shell(bottom,top,params["head_od"],params["head_id"])
+    if recorder:
+        recorder.record("base_tube","拉伸头管",
+                        f"Head tube · Ø{params['head_od']:g}/{params['head_id']:g} × 长 {params['head_length']:g} mm",
+                        [("Head tube",head)],"Head tube")
     crank=shell(bb_left,bb_right,params["bb_od"],params["bb_id"])
+    if recorder:
+        recorder.record("base_tube","拉伸五通套筒",
+                        f"Bottom bracket · Ø{params['bb_od']:g}/{params['bb_id']:g} × 宽 {params['bb_width']:g} mm",
+                        [("Head tube",head),("Bottom bracket",crank)],"Bottom bracket")
     seat=cad.tube(seat_base,seat_top,params["seat_od"],params["seat_wall"])
     if params.get("seat_ream_dia") and params.get("seat_ream_depth"):
         if params["seat_ream_dia"] >= params["seat_od"]:
@@ -357,6 +457,10 @@ def assemble(plan, params):
     seat=fittings.machine_seat_slot(seat,plan,params,notes)
     seat=main_solid(seat.cut(bb_cut),"Seat tube",notes)
     parts=[("Head tube",head),("Bottom bracket",crank),("Seat tube",seat)]
+    if recorder:
+        recorder.record("base_tube","拉伸座管并加工开槽与五通相贯",
+                        f"Seat tube · Ø{params['seat_od']:g} 壁厚 {params['seat_wall']:g} mm",
+                        parts,"Seat tube")
     if plan.get("radial_drills"):
         from frame_drawing_drills_cad import apply_drill
         hosts=dict(parts)
@@ -364,6 +468,9 @@ def assemble(plan, params):
             name=item["host"]
             hosts[name]=apply_drill(hosts[name],item,params)
             notes.extend(item.get("assumptions",[]))
+            parts=list(hosts.items())
+            if recorder:
+                recorder.record("drill","径向钻孔加工",f"{name} 径向钻孔",parts,name,force_names=(name,))
         parts=list(hosts.items())
     cutters=[("头管",cad.solid_cylinder(bottom,top,params["head_od"])),("五通",bb_cut),
              ("座管",cad.solid_cylinder(seat_base,seat_top,params["seat_od"]))]
@@ -387,6 +494,10 @@ def assemble(plan, params):
         plate=main_solid(profile_shape(plan,y,params,notes),"Dropout "+side,notes)
         plates[sign]=plate
         parts.append(("Dropout "+side,plate))
+        if recorder:
+            recorder.record("dropout",f"拉伸后叉片 ({side})",
+                            f"Dropout {side} · 板厚 {params['dropout_thickness']:g} mm",
+                            parts,"Dropout "+side)
     drawn_sections={entry["member_index"]:entry for entry in plan.get("drawn_tube_sections",[])}
     bodies=[]
     for i,item in enumerate(plan["side"]["members"]):
@@ -410,12 +521,23 @@ def assemble(plan, params):
             y_rear = (params["rear_spacing"]+params["dropout_thickness"])/2
             aux=plan["sections"].get("transverse_paths",{}).get(role) if is_stay else None
             path=stay_path(paths,distances,sign,y_front,y_rear,aux) if is_stay else paths
+            offset=float(item.get('y_offset_mm',0.))
+            if offset:
+                path=[p+App.Vector(0,offset,0) for p in path]
             if is_stay and not aux:
                 notes.append(f"{role}: 缺少已配准的横向轨迹，前后接头间按线性插值。")
             if aux:
                 notes.append(f"{role}: 按展开图横移轨迹配准，两端与轴距方向的连接位置对齐。")
             end_profile=plan["sections"].get("stay_ends",{}).get(role) if is_stay else None
-            if i+1 in drawn_sections:
+            if item.get('formed_wall_sections'):
+                if is_stay or i+1 in drawn_sections:
+                    raise ValueError('成形外壁与所选横向或截面构造冲突。')
+                from frame_wall_lofts import build_wall_tube
+                body,outer=build_wall_tube(item['formed_wall_sections'],wall)
+                if offset:
+                    body.translate(App.Vector(0,offset,0));outer.translate(App.Vector(0,offset,0))
+                notes.extend(item['formed_wall_sections']['limitations'])
+            elif i+1 in drawn_sections:
                 from frame_drawn_tube_sections_cad import make_drawn_tube
                 spec=drawn_sections[i+1]
                 body,outer=make_drawn_tube(path,spec,wall)
@@ -440,10 +562,22 @@ def assemble(plan, params):
             if (label!=other and other_role=="main" and body.BoundBox.intersect(outer.BoundBox)
                     and attaches_to_midspan((path[0],path[-1]),trace,radius)):
                 local_cutters.append((other,outer))
+        member=next((item for i,item in enumerate(plan['side']['members'],1)
+                     if label==f"{i:02d} {item['name']}"),None)
+        if member and member.get('formed_wall_sections'):
+            from frame_wall_lofts import validate_wall_junctions
+            validate_wall_junctions(member['formed_wall_sections'],[shape for _,shape in local_cutters])
+        if member and member.get('standalone'):
+            local_cutters=[]
         for receiver_name,receiver in local_cutters:
             if body.BoundBox.intersect(receiver.BoundBox):
                 body=main_solid(body.cut(receiver),label,notes,receiver_name)
         parts.append((label,body))
+        if recorder:
+            op = ("双壁变截面放样并相贯裁切" if (member and member.get('formed_wall_sections'))
+                  else "后叉管扫掠并相贯裁切" if role in ("chainstay","seatstay")
+                  else "主梁管放样并相贯裁切")
+            recorder.record("member",op,label,parts,label)
     for i,bridge in enumerate(plan["sections"].get("bridges",[]),1):
         if bridge.get("type")=="profile_joint_plate":
             from frame_detail_joints_cad import build_plate
@@ -454,6 +588,8 @@ def assemble(plan, params):
             except (Part.OCCError,RuntimeError,ValueError) as exc:
                 raise ValueError(f"{bridge['name']} 无法按选定的轮廓与支撑管建造 ({exc})") from exc
             parts.append((f"Stay bridge {i}",plate))
+            if recorder:
+                recorder.record("bridge","构造后叉连接板",f"Stay bridge {i} · {bridge.get('name','')}",parts,f"Stay bridge {i}")
             continue
         if bridge.get("type")!="round_cross_tube":
             raise ValueError("Unsupported accessory in the new-drawing recipe")
@@ -482,28 +618,69 @@ def assemble(plan, params):
             bore=cad.solid_cylinder(center-direction*(r+1),center+direction*(r+1),numeric(bridge["hole_mm"]))
             barrel=main_solid(barrel.cut(bore),"Stay bridge",notes)
         parts.append((f"Stay bridge {i}",barrel))
+        if recorder:
+            recorder.record("bridge","构造后叉桥管",f"Stay bridge {i}",parts,f"Stay bridge {i}")
         notes.append("桥管外廓与横钻孔由图上尺寸生成。桥管自身轴向内孔和端部焊缝缺乏截面依据，按实心桥体建模。")
     if not any(i["role"] in ("main","brace") for i in plan["side"]["members"]):
         raise ValueError("No side-view front members supported by the drawing")
-    parts.extend(fittings.make_fittings(plan,params,parts,notes))
+    from frame_shape_quality import boolean_ready
+    parts=[(name,boolean_ready(shape)) for name,shape in parts]
+    checked_ids={id(shape) for _,shape in parts}
+    added_fittings=fittings.make_fittings(plan,params,parts,notes)
+    for fname,fshape in added_fittings:
+        parts.append((fname,fshape))
+        if recorder:
+            recorder.record("fitting","构造附件",fname,parts,fname)
     if plan.get("eye_links"):
         from frame_eye_links_cad import make_eye_link
         for i,item in enumerate(plan["eye_links"],1):
             body,spring=make_eye_link(item)
             parts.extend([(f"Drawing eye link {i}",body),(f"Drawing coil {i}",spring)])
+            if recorder:
+                recorder.record("eye_link","构造双眼连杆与弹簧",f"Drawing eye link {i}",parts,f"Drawing eye link {i}")
             notes.extend(item.get("assumptions",[]))
     if plan.get("turned_parts"):
         from frame_drawing_turns_cad import make_turned_part
         for i,item in enumerate(plan["turned_parts"],1):
-            parts.append((f"Drawing turn {i}",make_turned_part(item,parts)))
+            tname=f"Drawing turn {i}"
+            parts.append((tname,make_turned_part(item,parts)))
+            if recorder:
+                recorder.record("turned_part","车削回转零件",f"{tname} · {item.get('name','')}",parts,tname)
             notes.extend(item.get("assumptions",[]))
     if plan.get("profile_extrusions"):
         from frame_profile_extrusions_cad import make_profile
         for i,item in enumerate(plan["profile_extrusions"],1):
-            parts.append((f"Drawing extrusion {i}",make_profile(item)))
+            ename=f"Drawing extrusion {i}"
+            parts.append((ename,make_profile(item)))
+            if recorder:
+                recorder.record("extrusion","拉伸闭合轮廓并打孔",f"{ename} · {item['name']}",parts,ename)
             notes.append(f"Drawing extrusion {i}：{item['name']}。{item['reason']}")
             if item["registration"].get("lateral_basis")=="model_interpreted":
                 notes.append(f"{item['name']} 的横向厚度与离轴距离已量取；辅助视图的左右朝向由模型判读，缺少独立左右标记。")
+    if plan['side'].get('assembly_cuts'):
+        from frame_assembly_ops import apply_receiver_cuts
+        labels={'base-head':'Head tube','base-seat':'Seat tube','base-bb':'Bottom bracket'}
+        labels.update({f'member-{i}':f"{i:02d} {item['name']}"
+                       for i,item in enumerate(plan['side']['members'],1) if item['role'] in ('main','brace')})
+        labels.update({f'profile-{i}':f'Drawing extrusion {i}' for i,_ in enumerate(plan.get('profile_extrusions',[]),1)})
+        envelopes={name:outer for name,_,_,_,outer,_,_ in bodies}
+        parts=apply_receiver_cuts(parts,labels,envelopes,plan['side']['assembly_cuts'])
+        if recorder:
+            cut_targets=[labels.get(op['target'],op['target']) for op in plan['side']['assembly_cuts']]
+            recorder.record("assembly_cut","装配开孔加工","、".join(cut_targets),parts,cut_targets[-1] if cut_targets else "",force_names=cut_targets)
+        notes.extend(f"装配开孔 {op['target']} / {op['tool']}：{op['reason']}" for op in plan['side']['assembly_cuts'])
+    if plan.get('cad_programs'):
+        from frame_cad_programs import execute_programs
+        before_map={n:id(s) for n,s in parts}
+        parts=execute_programs(parts,plan['cad_programs'])
+        if recorder:
+            changed_names=[n for n,s in parts if n not in before_map or id(s)!=before_map[n]]
+            prog_label="、".join(p.get('name','') for p in plan['cad_programs'])
+            recorder.record("cad_program","执行通用几何构造",prog_label,parts,
+                            changed_names[-1] if changed_names else "",force_names=changed_names)
+        for program in plan['cad_programs']:
+            notes.extend([program['reason'],*program.get('assumptions',[])])
+    parts=[(name,shape if id(shape) in checked_ids else boolean_ready(shape)) for name,shape in parts]
     return parts,list(dict.fromkeys(notes))
 
 
@@ -610,15 +787,61 @@ def write_document(plan,params,parts,path):
         App.closeDocument(doc.Name)
 
 
-def build(plan, directory):
+def _fallback_rungs(plan):
+    """Faithful build first, then documented simplifications, in order of least loss."""
+    rungs=[("as_drawn",None,None)]
+    sections=plan.get("sections") or {}
+    if sections.get("dropout_profile"):
+        rungs.append(("auto_dropout_slot",
+                      lambda p:p["sections"].pop("dropout_profile",None),
+                      "后钩爪改用按轴位与槽宽的规则板形：图上细节闭环未能通过内核，保留轴位、槽宽与板厚。"))
+    values=(plan.get("sections") or {}).get("values") or {}
+    if values.get("seat_ream_dia") is not None:
+        def drop_ream(p):
+            p["sections"]["values"].pop("seat_ream_dia",None)
+            p["sections"]["values"].pop("seat_ream_depth",None)
+        rungs.append(("no_seat_ream",drop_ream,
+                      "座口铰孔未切：径向余量不足，按标注壁厚切出会留下薄环；外径、壁厚与长度仍按图。"))
+    return rungs
+
+
+def build(plan, directory, live_file=None):
+    """Build faithfully and, if the kernel rejects a detail, degrade it explicitly instead of aborting."""
     out=Path(directory).resolve()
     out.mkdir(parents=True,exist_ok=True)
     params=parameters(plan)
-    parts,notes=assemble(plan,params)
+    attempt=copy.deepcopy(plan)
+    applied=[]
+    parts=notes=None
+    recorder=None
+    last_error=None
+    for name,step,note in _fallback_rungs(plan):
+        if step is not None:
+            step(attempt)
+            applied.append(name)
+            notes_extra=note
+        else:
+            notes_extra=None
+        try:
+            recorder=_StepRecorder(live_file=live_file)
+            parts,notes=assemble(attempt,params,recorder=recorder)
+            if notes_extra:
+                notes.insert(0,notes_extra)
+            if applied:
+                notes.insert(0,"内核拒绝原构造，已自动降级为："+"、".join(applied)+"。降级项均为已声明的工程近似，不是图纸实测。")
+            break
+        except Exception as exc:
+            last_error=exc
+            parts=None
+            continue
+    if parts is None:
+        raise last_error
     report=cad.export_model(parts,out)
-    report.update(drawing_plan=plan,construction_notes=notes)
+    report.update(drawing_plan=plan,construction_notes=notes,applied_fallbacks=applied)
     write(out/"validation.json",report)
     write(out/"parameters.json",params)
+    if recorder and recorder.steps:
+        write(out/"build_steps.json",recorder.export())
     write_document(plan,params,parts,out/"parametric.FCStd")
 
 
@@ -810,6 +1033,39 @@ def verify(directory):
             target=expected[key]
             checks.append({"field":key,"expected":round(target,5),"measured":round(v,5),
                            "unit":"deg" if key=="head_angle" else "mm","passed":abs(v-target)<=.08})
+        # Physical bore-clearance check: no secondary part may intrude into hollow tube bores.
+        bore_defs=[]
+        head_id_c=max(0.,params["head_id"]-.4)
+        if head_id_c>1.:
+            hb_pt=xz(landmark["head_bottom"])
+            ht_pt=hb_pt+unit(xz(landmark["head_top"])-hb_pt)*params["head_length"]
+            bore_defs.append(("Head tube",cad.solid_cylinder(hb_pt,ht_pt,head_id_c)))
+        seat_id_c=max(0.,params["seat_od"]-2*params["seat_wall"]-.4)
+        if seat_id_c>1.:
+            sb_pt=xz(landmark.get("seat_bottom",landmark["bb"]))
+            st_pt=xz(landmark["seat_top"])
+            bore_defs.append(("Seat tube",cad.solid_cylinder(sb_pt,st_pt,seat_id_c)))
+        bb_id_c=max(0.,params["bb_id"]-.4)
+        if bb_id_c>1.:
+            bb_pt=xz(landmark["bb"])
+            half_bb=params["bb_width"]/2
+            bore_defs.append(("Bottom bracket",cad.solid_cylinder(bb_pt+App.Vector(0,-half_bb,0),bb_pt+App.Vector(0,half_bb,0),bb_id_c)))
+        for pname,pshape in shapes.items():
+            if pname in ("Head tube","Seat tube","Bottom bracket"):
+                continue
+            for tname,bore in bore_defs:
+                if not pshape.BoundBox.intersect(bore.BoundBox):
+                    continue
+                try:
+                    intrusion=pshape.common(bore).Volume
+                except Exception:
+                    intrusion=0.
+                if intrusion>1.5:
+                    checks.append({"field":f"bore_clearance {pname} vs {tname}","expected":0.0,
+                                   "measured":round(intrusion,2),"unit":"mm^3","passed":False,
+                                   "detail":f"{pname} 穿入了空心 {tname} 内孔（侵入 {intrusion:.1f} mm³）。"
+                                            "包覆管件的夹环/套筒应使用 optional_features 夹环或 cad.wrap_collar(...) 绕管外壁同轴包覆；"
+                                            "外贴耳板应对称偏置到管壁外侧（|y_offset_mm| >= R_tube + thickness/2）或裁去管内材料，严禁穿模。"})
         groups=connection_groups(shapes)
         checks.extend(fittings.measure_fittings(plan,params,shapes))
         forming=any(c["station_basis"]!="defer" for c in plan.get("model_decision",{}).get("formed_plate_choices",[]))
@@ -855,9 +1111,10 @@ def cli():
     parser.add_argument("action",choices=("build","verify"))
     parser.add_argument("input",type=Path)
     parser.add_argument("output",type=Path)
+    parser.add_argument("--live-file",type=Path,default=None)
     args=parser.parse_args()
     if args.action=="build":
-        build(read(args.input),args.output)
+        build(read(args.input),args.output,live_file=args.live_file)
     else:
         write(args.output,verify(args.input))
 

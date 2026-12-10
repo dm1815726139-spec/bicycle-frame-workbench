@@ -45,11 +45,78 @@ def tube(start, end, od, wall):
     return cut(solid_cylinder(start, end, od), solid_cylinder(start, end, od - 2 * wall))
 
 
+def wrap_collar(start, end, host_od, wall, ear_dir=None, ear_length=0., ear_height=0.,
+                ear_thickness=0., ear_bore=0., gap=0.):
+    """Build a coaxial hollow sleeve wrapping outside a host tube, with optional external ears.
+
+    Never penetrates inside host_od, preventing bore-clipping on seat tubes, head tubes, or BBs.
+    """
+    p0, p1 = _vec(start), _vec(end)
+    axis_vec = p1 - p0
+    length = axis_vec.Length
+    if length < 1e-4 or host_od <= 0 or wall <= 0:
+        raise ValueError("wrap_collar requires positive length, host_od, and wall")
+    axis = axis_vec / length
+    mid = (p0 + p1) * 0.5
+    outer_od = float(host_od) + 2.0 * float(wall)
+    sleeve = cut(solid_cylinder(p0, p1, outer_od), solid_cylinder(p0 - axis * 2.0, p1 + axis * 2.0, float(host_od)))
+    if ear_dir is None or ear_length <= 0 or ear_thickness <= 0:
+        return sleeve
+    radial = _vec(ear_dir)
+    radial = radial - axis * radial.dot(axis)
+    if radial.Length < 1e-6:
+        raise ValueError("wrap_collar ear_dir must not be parallel to the tube axis")
+    radial = radial / radial.Length
+    lateral = axis.cross(radial)
+    lateral = lateral / lateral.Length
+    r_inner = float(host_od) * 0.5
+    h_ear = float(ear_height) if ear_height > 0 else length
+    root_offset = r_inner + float(wall) * 0.35
+    total_len = float(ear_length) + float(wall) * 0.65
+    box = Part.makeBox(total_len, float(ear_thickness), h_ear)
+    box.translate(App.Vector(root_offset, -float(ear_thickness) * 0.5, -h_ear * 0.5))
+    mat = App.Matrix()
+    mat.A11, mat.A21, mat.A31 = radial.x, radial.y, radial.z
+    mat.A12, mat.A22, mat.A32 = lateral.x, lateral.y, lateral.z
+    mat.A13, mat.A23, mat.A33 = axis.x, axis.y, axis.z
+    mat.A14, mat.A24, mat.A34 = mid.x, mid.y, mid.z
+    ear = box.transformGeometry(mat)
+    body = fuse(sleeve, ear)
+    body = cut(body, solid_cylinder(p0 - axis * 5.0, p1 + axis * 5.0, float(host_od)))
+    if gap > 0:
+        slot = Part.makeBox(total_len + r_inner + 4.0, float(gap), max(length, h_ear) + 4.0)
+        slot.translate(App.Vector(r_inner - 1.0, -float(gap) * 0.5, -max(length, h_ear) * 0.5 - 2.0))
+        body = cut(body, slot.transformGeometry(mat))
+    if ear_bore > 0:
+        bore_center = mid + radial * (r_inner + float(wall) + float(ear_length) * 0.5)
+        span = max(float(ear_thickness), outer_od) + 4.0
+        bolt = solid_cylinder(bore_center - lateral * (span * 0.5), bore_center + lateral * (span * 0.5), float(ear_bore))
+        body = cut(body, bolt)
+    return body
+
+
+def _repaired(shape, label):
+    """Bounded numerical repair: fix micro tolerances without moving surfaces or vertices."""
+    from frame_shape_quality import boolean_ready
+    return boolean_ready(shape)
+
+
+def _boolean(operation, first, second, label):
+    """Run one OCC boolean; retry once on operand tolerance damage, never on design error."""
+    try:
+        return operation(first, second)
+    except Exception as first_error:
+        try:
+            return operation(_repaired(first, label), _repaired(second, label))
+        except Exception as second_error:
+            raise ValueError(f"{label} 布尔运算失败：{first_error}；数值修复后仍失败：{second_error}") from second_error
+
+
 def cut(shape, *cutters):
     """Subtract cutters in order. Never silently return the original shape on failure."""
     result = shape
     for cutter in cutters:
-        result = result.cut(cutter)
+        result = _boolean(lambda a, b: a.cut(b), result, cutter, "切除")
         if result.isNull() or not result.Solids:
             raise ValueError("Boolean cut removed all material.")
     return result
@@ -61,7 +128,8 @@ def fuse(*shapes):
         raise ValueError("Nothing to fuse.")
     if len(shapes) == 1:
         return shapes[0]
-    return shapes[0].multiFuse(list(shapes[1:])).removeSplitter()
+    combined = _boolean(lambda a, b: a.multiFuse(list(b[1:])), shapes[0], shapes, "并集")
+    return combined.removeSplitter()
 
 
 def _section(center, tangent, width, height, reference):

@@ -121,5 +121,11 @@ if __name__ == "__main__":
         run(json.loads(Path(sys.argv[1]).read_bytes()), sys.stdin.buffer.read().decode("utf-8"))
     except Exception as exc:
         # The parent maps transport diagnostics to neutral, user-facing errors.
-        emit("error", message=str(exc).replace(os.environ.get("MOONSHOT_API_KEY") or "\0", "[hidden]"))
+        message=str(exc).replace(os.environ.get("MOONSHOT_API_KEY") or "\0", "[hidden]")
+        try:
+            diagnostic=Path(sys.argv[1]).resolve().parent.parent/"last_runtime_error.json"
+            diagnostic.write_text(json.dumps({'type':type(exc).__name__,'message':message},ensure_ascii=False),encoding='utf-8')
+        except OSError:
+            pass
+        emit("error", message=message)
         sys.exit(1)

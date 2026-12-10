@@ -107,14 +107,32 @@ class TurnTests(unittest.TestCase):
         placed=make_turned_part(fit,parts)
         checks=measure_turned_part(placed,fit,parts=parts)
         self.assertTrue(all(c["passed"] for c in checks),checks)
-        # At y=2, the near side of the host cylinder is x=7.5-sqrt(3²-1²).
-        depth=next(c["measured"] for c in checks if c["field"].endswith("hidden_axial_allowance"))
-        self.assertAlmostEqual(depth,7.5-math.sqrt(8)-4,places=3)
+        support=next(c for c in checks if c['field'].endswith('mount_supported_fraction'))
+        self.assertEqual(support['measured'],1.)
+        from frame_drawing_turns_cad import _landing
+        _,foot,direction,_=_landing(fit,parts)
+        old=free.fuse(foot.extrude(direction*(7.5-math.sqrt(8)-4))).removeSplitter()
+        old_checks=measure_turned_part(old,fit,parts=parts)
+        self.assertTrue(any(not c['passed'] for c in old_checks if c['field'].endswith('mount_supported_fraction')))
+        step=self.file.with_suffix('.step');placed.exportStep(str(step))
+        self.assertTrue(all(c['passed'] for c in measure_turned_part(Part.read(str(step)),fit,parts=parts)))
         self.assertAlmostEqual(placed.BoundBox.XMin,free.BoundBox.XMin,places=6)
         with self.assertRaises(ValueError):
             make_turned_part(fit,{"fixture host":host.translated(App.Vector(10,0,0))})
         with self.assertRaises(ValueError):
             make_turned_part({**item,"hidden_fit":{**fit["hidden_fit"],"overlap_y_mm":[3,4]}},parts)
+        hollow=host.cut(Part.makeCylinder(2,20,App.Vector(7.5,3,-10),App.Vector(0,0,1)))
+        hollow_fit={**fit,'hidden_fit':{**fit['hidden_fit'],'max_allowance_mm':8}}
+        hollow_parts={'fixture host':hollow}
+        saddle=make_turned_part(hollow_fit,hollow_parts)
+        self.assertTrue(all(c['passed'] for c in measure_turned_part(saddle,hollow_fit,parts=hollow_parts)))
+        with self.assertRaisesRegex(ValueError,'fit_hidden_to'):
+            make_turned_part({**item,'fit_options':[{'component':'fixture host'}]},parts)
+        flush_host=Part.makeBox(5,10,10,App.Vector(4,-5,-5))
+        flush_parts={'fixture host':flush_host}
+        flush=make_turned_part(fit,flush_parts)
+        self.assertAlmostEqual(flush.Volume,free.Volume,places=6)
+        self.assertTrue(all(c['passed'] for c in measure_turned_part(flush,fit,parts=flush_parts)))
 
     def test_export_withdraw_one_part_and_move_a_part(self):
         import FreeCAD as App, Import

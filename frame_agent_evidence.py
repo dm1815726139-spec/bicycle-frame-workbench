@@ -44,6 +44,10 @@ SURVEY_SCHEMA = {
 }
 
 _ANNOTATIONS = {"DIMENSION", "ARC_DIMENSION", "TEXT", "MTEXT"}
+_ANNOTATION_STYLE = re.compile(
+    r"图框|圖框|标题|標題|尺寸|标注|標註|投影线|投影線|构造线|構造線|"
+    r"defpoints|title.?block|\bborder\b|\bhatch\b|construction|annotation|leader|"
+    r"(?:^|[ _-])(?:dim(?:ension)?s?|notes?|projectors?)(?:$|[ _-])", re.I)
 
 _snapshots=OrderedDict()
 _snapshot_lock=RLock()
@@ -334,9 +338,8 @@ def _grid(points, region):
 
 
 def _marked_axis(row):
-    names=" ".join((row["effective_linetype"],row["effective_layer"])).upper()
     return (row["type"] in ("LINE","ARC","LWPOLYLINE","POLYLINE") and "start_xy" in row and
-            any(s in names for s in ("CENTER","CENTRE","ISO04W","中心线","中心線")))
+            _edge_style(row)=="axis")
 
 
 _NOTE_AXES=r"(\d+(?:\.\d+)?)\s*[*x×]\s*(\d+(?:\.\d+)?)"
@@ -490,10 +493,14 @@ def _edge_relation(family,kind,rows):
 
 
 def _edge_style(row):
-    style=" ".join((row.get("effective_linetype",""),row.get("effective_layer",""))).upper()
-    if any(s in style for s in ("CENTER","CENTRE","ISO04W","中心")):
+    styles=[row.get("effective_linetype",""),row.get("effective_layer","")]
+    styles.extend(f"{node.get('block','')} {node.get('effective_layer','')}" for node in row.get("insert_path",[]))
+    style=" ".join(styles).upper()
+    if row.get("type") in _ANNOTATIONS or _ANNOTATION_STYLE.search(style):
+        return "annotation"
+    if any(s in style for s in ("CENTER","CENTRE","ISO04","中心")):
         return "axis"
-    if any(s in style for s in ("DASH","HIDDEN","PHANTOM")):
+    if any(s in style for s in ("DASH","HIDDEN","PHANTOM","虚线","虛線")):
         return "hidden"
     return "edge"
 
@@ -713,6 +720,10 @@ def _compact(row,repeats,places):
     elif typ=="VIEW":
         return _rounded_value(row if row["bounds_xy"] is None else dict(result,name=row["name"],bounds_xy=row["bounds_xy"]),places)
     else:
+        if typ in ("LINE","ARC","CIRCLE","ELLIPSE","LWPOLYLINE","POLYLINE","SPLINE"):
+            role=_edge_style(row)
+            if role!="edge":
+                result["line_role"]=role
         if row.get("effective_linetype","").upper() not in ("","CONTINUOUS","BYLAYER"):
             result["linetype"]=row["effective_linetype"]
         if row.get("effective_layer","0")!="0":

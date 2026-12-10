@@ -4,7 +4,7 @@ import re
 from collections import defaultdict
 from itertools import combinations
 
-from frame_infer_sections import (_area, _at, _brake_bridge, _circle_radius, _dist_segment,
+from frame_infer_sections import (_area, _at, _brake_bridge, _circle_radius, _dist_segment, _projection_views,
                                   _dot, _inside, _mid, _poly_points, _read_annotations,
                                   _sub, _unit, _wire)
 
@@ -40,11 +40,11 @@ def _wires(rows):
             yield _wire(trace)
 
 
-def _registered_views(dims,raw,side,sections):
+def _registered_views(dims,raw,side,sections,*,measured_views=None):
     bb=side['origin_drawing_xy']; sign=side.get('x_sign',1)
     def world(p): return (bb[0]+sign*p[0],bb[1]+p[1])
     axle=world(side['landmarks']['rear_axle'])
-    dims_mm=sections['values'];gap=dims_mm['rear_spacing'];gauge=dims_mm['dropout_thickness']
+    dims_mm=sections['values'];gap=dims_mm['rear_spacing']
     roles={}
     for m in side['members']:
         if m['role'] not in ('chainstay','seatstay'): continue
@@ -54,6 +54,13 @@ def _registered_views(dims,raw,side,sections):
     for d in dims:
         a,b=d['extension1_xy'],d['extension2_xy']
         if not a or not b or abs(d['measurement']-gap)>.3 or abs(math.dist(a,b)-gap)>.3:continue
+        if measured_views is None:
+            gauge=dims_mm['dropout_thickness']
+        else:
+            measured=measured_views.get((d['handle'],d['scope']))
+            if measured is None:
+                continue
+            gauge=measured['thickness']
         n=_unit(_sub(a,b)); l=(-n[1],n[0])
         v={'origin':_mid(a,b),'n':n,'l':l,'scope':d['scope'],'gap':gap}
         # Both plate boundaries on BOTH sides must agree with the gap and the thickness.
@@ -62,7 +69,8 @@ def _registered_views(dims,raw,side,sections):
             # A dimension can live in model space while each plate is an INSERT.
             # Register the placed geometry in world coordinates, retaining each
             # instance address so one block definition cannot stand in for two plates.
-            if g['type']!='LINE' or g['centerline'] or g['scope'][:len(d['scope'])]!=d['scope']: continue
+            if (g['type']!='LINE' or g['centerline'] or g.get('annotation_edge')
+                    or g['scope'][:len(d['scope'])]!=d['scope']): continue
             (x,y),(xx,yy)=(_uv(v,g[k]) for k in ('start_xy','end_xy'))
             if abs(y-yy)>.25 or abs(x-xx)<2*gauge or min(x,xx)>.4 or max(x,xx)<-.4:continue
             for which in (-1,1):
@@ -93,7 +101,7 @@ def _registered_views(dims,raw,side,sections):
         scores.sort(reverse=True)
         if scores[0][0]<.94 or (len(scores)>1 and scores[0][0]-scores[1][0]<.025):continue
         _,role,direction,path=scores[0];v['l']=tuple(direction*x for x in l)
-        v.update(role=role,path=path);yield v
+        v.update(role=role,path=path,local_thickness_mm=gauge);yield v
 
 
 def _side_skin(view,limits,groups,top,member_height):
@@ -161,6 +169,31 @@ def _measured_stay(view, raw):
     if any(b[0]-a[0]<1e-5 for a,b in zip(points,points[1:])):return None
     return {'mapping':'measured_interior_arc_fraction','stations':points,'handles':[*view['handles'],*sorted(handles)],
             'method':'将成对中心线的实测横向坐标按纵向站位配准到侧视路径。未画出的末段至实际接头取线性插值。'}
+
+
+def registered_auxiliary_routes(dims, raw, side, sections):
+    """Register an individual view via local gauges and a drawn perpendicular projector."""
+    measured={(v['handles'][0],v['scope']):v for v in _projection_views(dims,raw)}
+    routes=[]
+    for view in _registered_views(dims,raw,side,sections,measured_views=measured):
+        path=view['path']
+        projectors=[]
+        for row in raw:
+            if row['type']!='LINE' or not row['centerline'] or row['scope']!=view['scope']:
+                continue
+            a,b=row['start_xy'],row['end_xy']
+            for source,target in ((a,b),(b,a)):
+                u,v=_uv(view,source)
+                uu,vv=_uv(view,target)
+                if (abs(u-uu)<=.15 and abs(vv)<=.35 and abs(v)>view['gap']/2
+                        and min(_dist_segment(source,p,q) for p,q in zip(path,path[1:]))<=.25):
+                    projectors.append(row['handle'])
+                    break
+        route=_measured_stay(view,raw) if projectors else None
+        if route:
+            route['handles']=list(dict.fromkeys([*route['handles'],*projectors]))
+        routes.append((view,list(dict.fromkeys(projectors)),route))
+    return routes
 
 
 def _pressed_geometry(view,wires,group,skin,normal,tangent,mid,thick,project,side,limits):
@@ -431,4 +464,11 @@ def infer_joint_details(path,side,sections,unit_info=None):
                 bridges.append(bridge)
         for plate in _plates(v,groups,top,side,sections,texts):
             if not any(b['type']==plate['type'] and math.dist(b['center_xz'],plate['center_xz'])<.3 for b in bridges):bridges.append(plate)
+    registered=defaultdict(list)
+    for view,_,route in registered_auxiliary_routes(dims,raw,side,sections):
+        if route:
+            registered[view['role']].append(route)
+    for role,routes in registered.items():
+        if len(routes)==1 and role not in result['transverse_paths']:
+            result['transverse_paths'][role]=routes[0]
     return result

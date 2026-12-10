@@ -63,6 +63,8 @@ def bound_unit(confirmation, source_sha256):
 
 
 _METRIC_THREAD = re.compile(r"(?:\d+\s*[*×x-]\s*)?M\s*(\d+(?:\.\d+)?)(?:\s*[×x*]\s*\d+(?:\.\d+)?)?",re.I)
+_VALUE_UNIT = re.compile(r"(?<![\w.])(?P<value>\d+(?:\.\d+)?)\s*(?P<unit>mm|cm|英寸|inch|inches|in|ft|米)(?![\w])",re.I)
+_TOLERANCE_RANGE = re.compile(r"\d+(?:\.\d+)?\s*[-–~至]\s*\d+(?:\.\d+)?\s*±\s*\d")
 
 
 def _placed_scale(path, rows):
@@ -147,6 +149,34 @@ def _placed_scale(path, rows):
                 block_witnesses=blocks[:6],thread_witnesses=holes[:4])
 
 
+def _annotation_units(rows):
+    """Resolve a unit only when a value-attached unit token and the metric tolerance table agree."""
+    values={}
+    for row in rows:
+        if row.get("type") not in ("TEXT","MTEXT","ATTRIB","ATTDEF"):
+            continue
+        text=_text(re.sub(r"\\[fF][^;]*;|\\[cC]\d+;|\\[Hh][^;]*;","",row.get("text_excerpt",""))
+                   .replace("\\P"," ").replace("{","").replace("}",""))
+        for match in _VALUE_UNIT.finditer(text):
+            name=_canonical(match.group("unit").lower())
+            values.setdefault(name,[]).append({"handle":row["handle"],"value":match.group(0).strip()})
+    ranges=[]
+    for row in rows:
+        if row.get("type") not in ("TEXT","MTEXT","ATTRIB","ATTDEF"):
+            continue
+        match=_TOLERANCE_RANGE.search(_text(row.get("text_excerpt","")))
+        if match:
+            ranges.append({"handle":row["handle"],"range":match.group(0).strip()})
+    if len(values)!=1 or len(ranges)<3:
+        return {}
+    unit,rows_found=next(iter(values.items()))
+    if unit not in ("mm","cm","m"):
+        return {}
+    return dict(status="resolved",unit=unit,source="drawing_value_unit",mm_per_unit=MM_PER_UNIT[unit],
+                inference="注记数值自带的单位与公称尺寸公差表的量级一致；沿用原图坐标。",
+                value_witnesses=rows_found[:4],tolerance_rows=ranges[:6])
+
+
 def drawing_unit_info(path, confirmed_unit=None):
     from frame_agent_evidence import drawing_snapshot
     scan,rows=drawing_snapshot(path)
@@ -180,7 +210,7 @@ def drawing_unit_info(path, confirmed_unit=None):
             facts.append("用户确认="+confirmed_unit)
         return dict(result,status="conflict",detail="图纸单位有冲突："+"，".join(facts)+"。请核对文件及单位设置。")
     if not notes and header is None and scan.get("complete_scan"):
-        inferred=_placed_scale(path,rows)
+        inferred=_placed_scale(path,rows) or _annotation_units(rows)
         if inferred:
             if confirmed_unit and confirmed_unit!=inferred["unit"]:
                 return dict(result,status="conflict",scale_evidence=inferred,

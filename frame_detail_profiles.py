@@ -2,6 +2,8 @@
 from collections import defaultdict
 import math
 
+from frame_agent_evidence import _edge_style
+
 
 def _scope(row):
     return tuple((p["handle"],p.get("row",0),p.get("column",p.get("col",0))) for p in row.get("insert_path",[]))
@@ -17,8 +19,7 @@ def _dot(a,b):
 
 
 def _visible(row):
-    style=" ".join(str(row.get(k,"")) for k in ("effective_linetype","effective_layer")).upper()
-    return not any(s in style for s in ("CENTER","CENTRE","DASH","HIDDEN","ISO04","中心","虛線","虚线"))
+    return _edge_style(row)=="edge"
 
 
 def _cycles(rows):

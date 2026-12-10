@@ -1,5 +1,6 @@
 """Visible, assembly-level orthographic edges from the STEP geometry reopened by the caller."""
 import math
+from types import SimpleNamespace
 
 
 def _visible(shape, direction):
@@ -35,6 +36,27 @@ def _owners(witnesses, candidates):
 def _world_trace(points,observer_y):
     # For projectEx((0,±1,0)) native horizontal is ±Z and vertical is X.
     return [[round(p.y,6),round(observer_y*p.x,6)] for p in points]
+
+
+def project_plane_edges(objects, origin, horizontal, vertical, sampling_mm):
+    """Project in a registered orthonormal plane, looking along its signed normal."""
+    import FreeCAD as App
+
+    zero=App.Vector(*origin)
+    u,v=App.Vector(*horizontal),App.Vector(*vertical)
+    if not all(math.isclose(axis.Length,1.,abs_tol=1e-8) for axis in (u,v)) or abs(u.dot(v))>1e-8:
+        raise ValueError("回投平面需要两个相互垂直的单位轴。")
+    # Map the plane to XZ with a proper rigid transform. A negative canonical Y
+    # is the side of the observer, corresponding to u cross v in world coordinates.
+    n=v.cross(u)
+    matrix=App.Matrix(u.x,u.y,u.z,-u.dot(zero),n.x,n.y,n.z,-n.dot(zero),
+                      v.x,v.y,v.z,-v.dot(zero),0.,0.,0.,1.)
+    placed=[]
+    for obj in objects:
+        shape=obj.Shape.copy()
+        shape.transformShape(matrix)
+        placed.append(SimpleNamespace(Shape=shape,Label=obj.Label))
+    return project_side_edges(placed,sampling_mm)
 
 
 def project_side_edges(objects, sampling_mm, *, observer_y=-1, isolated=None):

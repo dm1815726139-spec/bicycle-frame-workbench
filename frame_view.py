@@ -113,7 +113,8 @@ class FrameView(tk.Frame):
         self.renderer.SetBackground(.90,.935,.956)
         self.renderer.SetBackground2(.977,.983,.985)
         self.renderer.GradientBackgroundOn()
-        self.renderer.SetUseFXAA(True)
+        # Keep window multisampling. FXAA with MSAA can black out the main layer on Windows.
+        self.renderer.SetUseFXAA(False)
         self.renderer.AutomaticLightCreationOff()
         rw.AddRenderer(self.renderer)
         self._light = vtkLightKit()

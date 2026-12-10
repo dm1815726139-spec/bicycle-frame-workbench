@@ -209,13 +209,26 @@ class NewDrawingTools:
         stage.mkdir()
         plan_file=work/"plan.json"
         _save(plan_file,plan)
-        run_cad_process(self.python,[ROOT/"frame_new_kernel.py","build",plan_file,stage],self.stop)
-        measured=self._verify(stage,work)
-        report=_read(stage/"validation.json")
-        report["independent_step_check"]=measured
-        _save(stage/"validation.json",report)
-        self._check_source()
-        publish_build(stage,self.output)
+        live_file=self.output/"live_build.json"
+        try:
+            run_cad_process(self.python,[ROOT/"frame_new_kernel.py","build",plan_file,stage,"--live-file",live_file],self.stop)
+            measured=self._verify(stage,work)
+            report=_read(stage/"validation.json")
+            report["independent_step_check"]=measured
+            _save(stage/"validation.json",report)
+            self._check_source()
+            publish_build(stage,self.output)
+            steps_file=stage/"build_steps.json"
+            if steps_file.is_file():
+                try:
+                    os.replace(steps_file,self.output/"build_steps.json")
+                except OSError:
+                    pass
+        finally:
+            try:
+                live_file.unlink()
+            except OSError:
+                pass
         return measured
 
     def call(self, name, arguments=None):

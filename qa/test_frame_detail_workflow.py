@@ -96,6 +96,8 @@ class DetailWorkflow(unittest.TestCase):
                         saved["messages"][0]["content"]=legacy_prompt
                     app.selected_chat.return_value=saved
                     app.request=None
+                    from frame_parallel_tasks import DrawingTaskQueue
+                    app._task_manager=DrawingTaskQueue()
                     Workbench.send(app)
                     self.assertEqual(runtime.call_args.args[2],"bound-session")
                     self.assertEqual(runtime.call_args.kwargs["context"].get("detail_workflow"),

@@ -125,7 +125,8 @@ def _read_annotations(path, unit_info=None, *, geometry_scale=1.):
     encoding = _header_encoding(header)
     code=int(header.get("$INSUNITS",0))
     resolved_mm=(unit_info is not None and unit_info.get("status")=="resolved"
-                 and unit_info.get("unit")=="mm" and unit_info.get("source") in ("drawing_note","user_confirmed","placed_block_units"))
+                 and unit_info.get("unit")=="mm"
+                 and unit_info.get("source") in ("drawing_note","user_confirmed","placed_block_units","drawing_value_unit"))
     physical_conversion=(unit_info and unit_info.get("status")=="resolved" and geometry_scale!=1.
                          and geometry_scale==unit_info.get("mm_per_unit"))
     if code!=4 and not (code==0 and resolved_mm) and not physical_conversion:

@@ -24,21 +24,42 @@ from frame_assistant import connection_status, harness_turn, remember_receipt, t
 from frame_projection_view import OVERLAY_FILENAME, SHEET_TITLE, bound_projection, projection_caption
 from frame_view import FrameView
 from live_controller import LiveModels
+from frame_parallel_tasks import DrawingTaskQueue
 
 
 ROOT = Path(__file__).resolve().parent
 PAPER, BACK, INK, DIM, BLUE = "#ffffff", "#f1f4f7", "#193044", "#5e7183", "#2563a7"
 FONT = "Microsoft YaHei UI"
+_LEGACY_NEW_DRAWING_PROMPTS = (
+    "请独立读取当前这张新图。用图上实体和标注判断各管件、接头的连接关系，"
+    "提交你自己的建模方案，说明判断依据与仍待确认的部分。"
+    "核对辅助视图和加工标注后，生成 STEP 和可编辑 FreeCAD 模型。把导出的实体逐项反查原图，对有据的遗漏进行修订，报告实测及仍缺的细节。",
+    "请独立读取当前这张新图。用图上实体和标注判断各管件、接头的连接关系，"
+    "提交你自己的建模方案，说明判断依据与仍待确认的部分。"
+    "随后调用建模工具生成 STEP 和可编辑 FreeCAD 模型，重新打开 STEP 核验，并报告实测结果。",
+)
 NEW_DRAWING_PROMPT = (
     "请独立读取当前这张新图。用图上实体和标注判断各管件、接头的连接关系，"
     "提交你自己的建模方案，说明判断依据与仍待确认的部分。"
     "核对辅助视图和加工标注后，生成 STEP 和可编辑 FreeCAD 模型。把导出的实体逐项反查原图，对有据的遗漏进行修订，报告实测及仍缺的细节。"
+    "\n判图纪律（对任意图纸成立，无需再向用户确认）："
+    "\n1 先分清各独立视图的平面与投影关系。视图数量不等于零件数量：新增实体前先说明它与已有构件的对应关系，"
+    "若只是同一零件的另一视图就修订原构件，不要复制成一个额外零件。"
+    "\n2 本图把圆管画成两条等距壁线，间距即外径。等距、无孔的壁线带先按圆管判断，"
+    "不要默认按某个假定厚度拉伸成薄板；确需板材时须有剖面或端视图支持，并写明依据。"
+    "\n3 独立局部视图在纸面上的平移与转角不是装配间隙。装配位置须由孔轴、投影连线、对应边或尺寸关联到宿主后再确定。"
+    "\n4 一次失败的布尔或回读只说明该构造有误，不能当作图纸证据，也不能据此否定图中其余图元；重新读图元、线型和关联视图后再判断。"
+    "\n5 第三维未标注时，自主取最少的可修订假设，逐条写进 assumptions 并保留待核，不要因此整件不建，也不要为单个未标厚度中断建模。"
+    "不能把假设冒充图纸已证实的尺寸。"
+    "\n6 主梁/斜撑若在原图有弯曲或变截面双壁，主动查全每侧连续相连的真实外壁段（可能由多段 LINE/ARC 拼接），"
+    "用 submit_frame_plan 的 side_walls 构造变截面空心管；若遇端部延续校验报错，先核查提示的邻接可见边，不要轻易退回超差的等截面近似。"
+    "\n7 提交主体后核对 inspect_frame_details(plan_sha256='current') 返回的 uncovered_closed_details 与 detail_obligations，"
+    "对确属真实局部件的耳板、夹紧件、支架、孔槽等用 profile_extrusions 或 cad_programs 补建。"
+    "\n8 每次构造后必须调用 verify_frame 重新打开 STEP 实测，再按需调用 audit_frame_details；"
+    "若实测仍有可定位且工具可表达的错漏，在本次任务内自主修订并再次 build_frame + verify_frame，直到交付完整可核模型，不要只做草模就停下等用户提醒。"
+    "报告实际新增或修订了什么、哪些项未通过、哪些是假设。确有不可解的多解时，说明具体缺哪一项图证。"
 )
-_PREVIOUS_NEW_DRAWING_PROMPT = (
-    "请独立读取当前这张新图。用图上实体和标注判断各管件、接头的连接关系，"
-    "提交你自己的建模方案，说明判断依据与仍待确认的部分。"
-    "随后调用建模工具生成 STEP 和可编辑 FreeCAD 模型，重新打开 STEP 核验，并报告实测结果。"
-)
+_PREVIOUS_NEW_DRAWING_PROMPT = _LEGACY_NEW_DRAWING_PROMPTS[1]
 PARAMETER_NAMES = {
     "head_length":"头管长度","head_od":"头管外径","head_bore":"头管内径",
     "bb_width":"五通宽度","bb_od":"五通外径","bb_bore":"五通内径",
@@ -80,14 +101,10 @@ def digest(path):
 
 
 def drawing_workflow_for_chat(chat,standard=False):
-    """The modeling button's workflow follows its chat through follow-ups and desktop restarts."""
+    """Enable the full build_and_audit workflow for all new-drawing agent sessions."""
     if chat.get("drawing_mode")!="new_drawing" or chat.get("drawing_agent") not in ("deepseek","kimi"):
         return None
-    if standard or chat.get("detail_workflow")=="build_and_audit":
-        return "build_and_audit"
-    # Older desktop builds saved the exact button prompt but had no workflow field.
-    first=next((m.get("content") for m in chat.get("messages",[]) if m.get("role")=="user"),None)
-    return "build_and_audit" if first in (NEW_DRAWING_PROMPT,_PREVIOUS_NEW_DRAWING_PROMPT) else None
+    return "build_and_audit"
 
 
 def windows_boot_time():
@@ -216,6 +233,61 @@ class DrawingView(tk.Canvas):
         self.create_image(0,0,image=self.photo,anchor="nw")
 
 
+def _part_step_title(name):
+    low = str(name).lower()
+    if "head" in low or "头管" in name:
+        return "拉伸头管"
+    if "bottom bracket" in low or "五通" in name:
+        return "拉伸五通套筒"
+    if "seat tube" in low or "座管" in name:
+        return "拉伸座管并加工开槽"
+    if "dropout" in low or "叉片" in name or "尾片" in name:
+        return "拉伸后叉片并切孔"
+    if "bridge" in low or "桥" in name:
+        return "构造后叉桥管/连接板"
+    if "extrusion" in low or "耳板" in name:
+        return "拉伸闭合轮廓并打孔"
+    if "program" in low or "台阶" in name:
+        return "执行通用几何构造"
+    if "turn" in low:
+        return "车削回转零件"
+    if "eye link" in low or "coil" in low:
+        return "构造双眼连杆与弹簧"
+    if "chain" in low or "seat stay" in low or "seatstay" in low or "后下叉" in name or "后上叉" in name:
+        return "扫掠后叉管并相贯裁切"
+    return "放样管件并相贯裁切"
+
+
+def _synthesize_build_steps(mesh_data):
+    parts = (mesh_data or {}).get("parts") or []
+    if not parts:
+        return None
+    meshes = {str(i): p for i, p in enumerate(parts)}
+    steps = []
+    for i, part in enumerate(parts):
+        name = str(part.get("name", f"部件 {i + 1}"))
+        steps.append({
+            "index": i + 1,
+            "stage": "part",
+            "title": _part_step_title(name),
+            "detail": name,
+            "active_part": name,
+            "mesh_ids": [str(k) for k in range(i + 1)],
+        })
+    return {"version": 1, "unit": (mesh_data or {}).get("unit", "mm"), "meshes": meshes, "steps": steps}
+
+
+def _step_mesh_payload(steps_data, step_idx):
+    steps = (steps_data or {}).get("steps") or []
+    if not steps:
+        return None, None
+    idx = max(0, min(len(steps) - 1, int(step_idx)))
+    step = steps[idx]
+    meshes = steps_data.get("meshes") or {}
+    parts = [meshes[mid] for mid in step.get("mesh_ids", []) if mid in meshes]
+    return {"unit": steps_data.get("unit", "mm"), "parts": parts}, step
+
+
 class Workbench:
     def __init__(self, window, root=ROOT):
         self.window, self.root = window, root
@@ -239,15 +311,23 @@ class Workbench:
         self.preview_lock = threading.Lock()
         self.preview_key = None
         self.active = None
-        self.request = None
-        self.projection_request = None
-        self.request_status = ""
+        self._task_manager = DrawingTaskQueue(self.store.get('parallel_models',2))
+        self.task_window = None
         self.jobs = set()
         self.unknown = {}
         self.session_keys = {}
         self.image_drafts = {}
+        self.input_drafts = {}
+        self.composer_key = None
         self.edit = None
         self.closed = False
+        self.closing = False
+        self._steps_data = None
+        self._step_index = 0
+        self._step_playing = False
+        self._step_after = None
+        self._step_live = False
+        self._step_slider_lock = False
         self.window.title("车架工程工作台  ·  二维图纸与参数化建模")
         self.window.geometry("1490x850")
         self.window.minsize(1020,620)
@@ -256,6 +336,121 @@ class Workbench:
         self.layout()
         self.select_project(self.pid,save=False)
         self.window.after(60,self.pump)
+
+    def current_task_key(self):
+        chat=self.selected_chat() if hasattr(self,'convos') else None
+        return (self.pid,self.active or '@assistant',chat['id']) if chat else None
+
+    @property
+    def request(self):
+        manager=self.__dict__.get('_task_manager')
+        task=manager.active.get(self.current_task_key()) if manager else None
+        return task.request if task else None
+
+    @request.setter
+    def request(self,value):
+        # Lightweight preview fixtures constructed without a task registry.
+        if value is not None or '_task_manager' in self.__dict__:
+            raise AttributeError('请通过任务队列提交或停止建模。')
+
+    @property
+    def projection_request(self):
+        manager=self.__dict__.get('_task_manager')
+        task=manager.active.get(self.current_task_key()) if manager else None
+        return task.request if task and task.kind=='projection' else None
+
+    @property
+    def request_status(self):
+        manager=self.__dict__.get('_task_manager')
+        task=manager.active.get(self.current_task_key()) if manager else None
+        return task.status if task else ''
+
+    def enqueue_task(self,key,target,*,label='',kind='model',stop=None):
+        manager=self.__dict__.get('_task_manager')
+        if manager is None:
+            manager=self._task_manager=DrawingTaskQueue()
+        task=manager.submit(key,target,label=label,kind=kind,stop=stop)
+        return task
+
+    def launch_tasks(self):
+        if self.__dict__.get('closing',False):return
+        for task in self._task_manager.ready():
+            def execute(job=task):
+                try:
+                    job.target()
+                except BaseException:
+                    # The regular worker reports redacted errors itself.
+                    self.events.put(('task_crash',job.event_key,None))
+                finally:
+                    self.events.put(('task_finished',job.event_key,None))
+            try:
+                threading.Thread(target=execute,daemon=True).start()
+            except Exception:
+                self.events.put(('task_crash',task.event_key,None))
+        self.refresh_task_view()
+
+    def refresh_task_view(self):
+        counts=self._task_manager.counts()
+        self.tasks_btn.configure(text=f"任务 {counts['running']}/{self._task_manager.limit}"
+                                 +(f" · 排队 {counts['queued']}" if counts['queued'] else ''))
+        if self.task_window is None or not self.task_window.winfo_exists():
+            return
+        selected=self.task_tree.selection()
+        for iid in self.task_tree.get_children():
+            self.task_tree.delete(iid)
+        states={'queued':'排队中','running':'运行中','stopping':'停止中','finished':'已完成',
+                'cancelled':'已停止','failed':'失败'}
+        for task in [*self._task_manager.active.values(),*self._task_manager.history]:
+            self.task_tree.insert('','end',iid=task.generation,
+                                  values=(task.label,states[task.state],public_text(task.status)))
+        if selected and self.task_tree.exists(selected[0]):
+            self.task_tree.selection_set(selected)
+        self.task_summary.configure(text=f"正在运行 {counts['running']} 个任务，排队 {counts['queued']} 个。切换图纸不会停止任务。")
+
+    def show_tasks(self):
+        if self.task_window is not None and self.task_window.winfo_exists():
+            self.task_window.lift();self.refresh_task_view();return
+        win=self.task_window=tk.Toplevel(self.window)
+        win.title('多图建模任务');win.geometry('790x360');win.configure(bg=PAPER)
+        row=tk.Frame(win,bg=PAPER);row.pack(fill='x',padx=12,pady=10)
+        label(row,'同时运行',10).pack(side='left')
+        limit=ttk.Combobox(row,state='readonly',width=3,values=(1,2,3,4))
+        limit.set(str(self._task_manager.limit));limit.pack(side='left',padx=6)
+        label(row,'张图，超过的自动排队',9,color=DIM).pack(side='left')
+        def set_limit(_):
+            self._task_manager.limit=int(limit.get())
+            self.store['parallel_models']=self._task_manager.limit
+            self.persist();self.launch_tasks();self.on_chat()
+        limit.bind('<<ComboboxSelected>>',set_limit)
+        self.task_summary=label(win,'',9,color=DIM)
+        self.task_summary.pack(fill='x',padx=12,pady=(0,6))
+        self.task_tree=ttk.Treeview(win,columns=('drawing','state','status'),show='headings',selectmode='browse')
+        for name,title,width in [('drawing','图纸 / 会话',230),('state','状态',75),('status','进度',430)]:
+            self.task_tree.heading(name,text=title);self.task_tree.column(name,width=width)
+        self.task_tree.pack(fill='both',expand=True,padx=12)
+        def chosen():
+            ids=self.task_tree.selection()
+            return next((t for t in [*self._task_manager.active.values(),*self._task_manager.history]
+                         if ids and t.generation==ids[0]),None)
+        def visit():
+            task=chosen()
+            if task is None:return
+            pid,mid,token=task.key
+            if pid!=self.pid:self.select_project(pid)
+            if self.pid!=pid:return
+            if mid=='@assistant':self.active=None;self.refresh_model()
+            if mid!='@assistant' and self.tree.exists(mid):
+                self.tree.selection_set(mid);self.tree.see(mid);self.on_model()
+            chats=self.state['chats'].get(mid,[])
+            index=next((i for i,c in enumerate(chats) if c['id']==token),None)
+            if index is not None:self.refresh_chats(index)
+        def stop_chosen():
+            task=chosen()
+            if task:self.stop_task(task.key)
+        row=tk.Frame(win,bg=PAPER);row.pack(fill='x',padx=12,pady=10)
+        button(row,'查看图纸',visit).pack(side='left')
+        button(row,'停止所选任务',stop_chosen).pack(side='right')
+        self.refresh_task_view()
 
     def style(self):
         style = ttk.Style(self.window)
@@ -346,6 +541,8 @@ class Workbench:
         self.route.current(int(self.engine == "kimi"))
         self.route.bind("<<ComboboxSelected>>", self.switch_route)
         self.conn = label(connection_bar,"",9,color=BLUE,bg="#edf4fb",pady=4)
+        self.tasks_btn=button(connection_bar,'任务 0/2',self.show_tasks)
+        self.tasks_btn.pack(side='right',padx=3)
         self.conn.pack(side="left",fill="x",expand=True)
         self.chat_text = scroll_text(panel)
         self.chat_text.tag_configure("who",foreground=BLUE,font=(FONT,9,"bold"),spacing1=8)
@@ -400,6 +597,24 @@ class Workbench:
         self.part.pack(side="right")
         self.part.bind("<<ComboboxSelected>>",self.part_change)
         self.viewer=FrameView(view); self.viewer.pack(fill="both",expand=True)
+        self.build_bar=tk.Frame(view,bg="#f4f8fb",highlightthickness=1,highlightbackground="#d6e2ec")
+        self.build_bar.pack(fill="x",pady=(4,0))
+        row1=tk.Frame(self.build_bar,bg="#f4f8fb"); row1.pack(fill="x",padx=6,pady=(4,2))
+        self.step_play_btn=button(row1,"▶ 播放过程",self.toggle_step_play,True)
+        self.step_play_btn.pack(side="left",padx=(0,4))
+        self.step_prev_btn=button(row1,"⏮",self.step_prev)
+        self.step_prev_btn.pack(side="left",padx=(0,2))
+        self.step_next_btn=button(row1,"⏭",self.step_next)
+        self.step_next_btn.pack(side="left",padx=(0,6))
+        self.step_speed=ttk.Combobox(row1,state="readonly",width=5,values=("0.5x","1x","2x"))
+        self.step_speed.current(1)
+        self.step_speed.pack(side="left",padx=(0,8))
+        self.step_scale=ttk.Scale(row1,from_=1,to=1,orient="horizontal",command=self.on_step_scale)
+        self.step_scale.pack(side="left",fill="x",expand=True,padx=(0,8))
+        self.step_count_lbl=label(row1,"步骤 0/0",9,bold=True,color=INK,bg="#f4f8fb")
+        self.step_count_lbl.pack(side="right")
+        self.step_caption=label(self.build_bar,"暂无建模过程记录",9,color=BLUE,bg="#f4f8fb")
+        self.step_caption.pack(fill="x",padx=8,pady=(0,4))
         self.view_info=label(view,"左键旋转  ·  滚轮缩放  ·  右键平移",8,color=DIM,padx=4,pady=4)
         self.view_info.pack(fill="x")
         tools=tk.Frame(draw,bg=PAPER);tools.pack(fill="x",pady=5)
@@ -482,6 +697,9 @@ class Workbench:
 
     def select_project(self,pid,save=True):
         if save and not self.finish_edit(True): return
+        if self.composer_key is not None:
+            self.input_drafts[self.composer_key]=self.input.get('1.0','end-1c')
+            self.composer_key=None
         self.pid=pid;self.state=self.projects[pid]
         self.state.setdefault("imported",{});self.state.setdefault("chats",{})
         self.restore_verified_chats()
@@ -510,7 +728,7 @@ class Workbench:
         if not name or any(p["name"].casefold()==name.casefold() for p in self.projects.values()):
             raise ValueError("请输入尚未使用的项目名称。")
         if clone and (any(pid==self.pid for pid,_ in self.jobs) or any(key[0]==self.pid for key in self.live.jobs) or
-                      self.request and self.request[0]==self.pid):
+                      any(t.key[0]==self.pid for t in self._task_manager.active.values())):
             raise ValueError("当前项目正在重建，完成后可保存包含最新模型的副本。")
         if not self.finish_edit(True): return
         pid=uuid.uuid4().hex
@@ -869,11 +1087,8 @@ class Workbench:
         identity=dict(chat["new_verified_identity"])
         options={key:copy.deepcopy(asset[key]) for key in ("confirmed_drawing_units","confirmed_dimensions") if asset.get(key)}
         stop=threading.Event()
-        job=(self.pid,self.active,chat["id"],stop)
-        self.projection_request=self.request=job
-        self.request_status="正在本机重新打开 STEP，生成原图回投检查…"
+        key=(self.pid,self.active,chat["id"])
         self.new_readout_stamp=None
-        self.on_chat()
         def recheck():
             try:
                 from frame_agent_tools import recheck_projection
@@ -881,22 +1096,171 @@ class Workbench:
                 error=None
             except Exception as exc:
                 error=str(exc)
-            self.events.put(("projection_done",job,error))
-        threading.Thread(target=recheck,daemon=True).start()
+            self.events.put(("projection_done",task.event_key,error))
+        task=self.enqueue_task(key,recheck,label=source.name,kind='projection',stop=stop)
+        self.launch_tasks();self.on_chat()
 
     @staticmethod
     def set_text(box, text):
         box.configure(state="normal"); box.delete("1.0","end")
         box.insert("end",public_text(text)); box.configure(state="disabled")
 
+    def stop_step_playback(self):
+        self._step_playing=False
+        if self._step_after is not None:
+            try:
+                self.window.after_cancel(self._step_after)
+            except tk.TclError:
+                pass
+            self._step_after=None
+        if hasattr(self,"step_play_btn"):
+            self.step_play_btn.configure(text="▶ 播放过程")
+
+    def _set_step_controls_state(self, enabled):
+        state=("!disabled",) if enabled else ("disabled",)
+        for widget in (self.step_play_btn,self.step_prev_btn,self.step_next_btn,self.step_scale):
+            widget.state(state)
+
+    def load_build_steps(self, mesh_path, mesh_data):
+        self.stop_step_playback()
+        self._step_live=False
+        steps_data=None
+        if mesh_path is not None:
+            steps_file=Path(mesh_path).with_name("build_steps.json")
+            if steps_file.is_file():
+                try:
+                    raw=read(steps_file,None)
+                    if isinstance(raw,dict) and raw.get("steps") and raw.get("meshes"):
+                        steps_data=raw
+                except (OSError,ValueError):
+                    steps_data=None
+        if steps_data is None and mesh_data:
+            steps_data=_synthesize_build_steps(mesh_data)
+        self._steps_data=steps_data
+        steps=(steps_data or {}).get("steps") or []
+        if not steps:
+            self._step_index=0
+            self._step_slider_lock=True
+            self.step_scale.configure(from_=1,to=1)
+            self.step_scale.set(1)
+            self._step_slider_lock=False
+            self.step_count_lbl.configure(text="步骤 0/0")
+            self.step_caption.configure(text="暂无建模过程记录")
+            self._set_step_controls_state(False)
+            return
+        total=len(steps)
+        self._step_index=total-1
+        self._step_slider_lock=True
+        self.step_scale.configure(from_=1,to=max(1,total))
+        self.step_scale.set(total)
+        self._step_slider_lock=False
+        last=steps[-1]
+        self.step_count_lbl.configure(text=f"步骤 {total}/{total}")
+        detail=last.get("detail") or ""
+        title=last.get("title") or "建模完成"
+        self.step_caption.configure(text=f"已完成全部 {total} 步 · 最后一步：{title}"+(f"（{detail}）" if detail and detail!=title else ""))
+        self._set_step_controls_state(total>1)
+
+    def apply_build_step(self, index, *, preserve_camera=True, highlight=True):
+        steps=(self._steps_data or {}).get("steps") or []
+        if not steps:
+            return
+        total=len(steps)
+        idx=max(0,min(total-1,int(index)))
+        self._step_index=idx
+        payload,step=_step_mesh_payload(self._steps_data,idx)
+        if not payload or not step:
+            return
+        try:
+            self.viewer.load(payload,"",preserve_camera=preserve_camera)
+        except (OSError,KeyError,ValueError):
+            return
+        active=step.get("active_part") or ""
+        if highlight and active and active in self.viewer.names and idx < total-1:
+            self.viewer.selected=self.viewer.names.index(active)
+        elif highlight and active and active in self.viewer.names and self._step_playing:
+            self.viewer.selected=self.viewer.names.index(active)
+        else:
+            self.viewer.selected=-1
+        self.viewer.schedule()
+        self.part["values"]=["全部部件"]+self.viewer.names
+        self.part.current(0)
+        self._step_slider_lock=True
+        self.step_scale.set(idx+1)
+        self._step_slider_lock=False
+        self.step_count_lbl.configure(text=f"步骤 {idx+1}/{total}")
+        title=step.get("title") or "建模步骤"
+        detail=step.get("detail") or ""
+        prefix="▶ 正在演示" if self._step_playing else "建模工序"
+        self.step_caption.configure(text=f"{prefix} · 第 {idx+1} 步：{title}"+(f" — {detail}" if detail and detail!=title else ""))
+        self.view_info.configure(text=f"当前显示 {len(self.viewer.names)} 个部件（第 {idx+1}/{total} 步）    ·    左键旋转  ·  滚轮缩放  ·  右键平移")
+
+    def toggle_step_play(self):
+        steps=(self._steps_data or {}).get("steps") or []
+        if len(steps)<=1:
+            return
+        if self._step_playing:
+            self.stop_step_playback()
+            self.apply_build_step(self._step_index,preserve_camera=True,highlight=True)
+            return
+        self._step_playing=True
+        self.step_play_btn.configure(text="⏸ 暂停")
+        start=0 if self._step_index>=len(steps)-1 else self._step_index+1
+        self.apply_build_step(start,preserve_camera=bool(self.viewer.names),highlight=True)
+        self._schedule_step_tick()
+
+    def _schedule_step_tick(self):
+        if not self._step_playing or self.closed:
+            return
+        speed_map={"0.5x":1300,"1x":750,"2x":380}
+        delay=speed_map.get(self.step_speed.get(),750)
+        self._step_after=self.window.after(delay,self._step_tick)
+
+    def _step_tick(self):
+        self._step_after=None
+        if not self._step_playing or self.closed:
+            return
+        steps=(self._steps_data or {}).get("steps") or []
+        if self._step_index+1>=len(steps):
+            self.stop_step_playback()
+            self.apply_build_step(len(steps)-1,preserve_camera=True,highlight=False)
+            return
+        self.apply_build_step(self._step_index+1,preserve_camera=True,highlight=True)
+        self._schedule_step_tick()
+
+    def step_prev(self):
+        if not self._steps_data:
+            return
+        self.stop_step_playback()
+        self.apply_build_step(self._step_index-1,preserve_camera=True,highlight=True)
+
+    def step_next(self):
+        if not self._steps_data:
+            return
+        self.stop_step_playback()
+        self.apply_build_step(self._step_index+1,preserve_camera=True,highlight=True)
+
+    def on_step_scale(self, value):
+        if self._step_slider_lock or not self._steps_data:
+            return
+        idx=int(round(float(value)))-1
+        if idx==self._step_index:
+            return
+        self.stop_step_playback()
+        self.apply_build_step(idx,preserve_camera=True,highlight=True)
+
     def show_mesh(self,mesh,identity):
         stamp=(str(mesh),mesh.stat().st_mtime_ns) if mesh and mesh.is_file() else (identity,None)
-        if self.mesh_stamp==stamp: return
+        if self.mesh_stamp==stamp and not self._step_live: return
+        mesh_data=None
         try:
-            self.viewer.load(read(mesh,None) if mesh else None,"本会话尚无三维结果")
+            mesh_data=read(mesh,None) if mesh else None
+            self.viewer.load(mesh_data,"本会话尚无三维结果")
         except (OSError,KeyError,ValueError):
+            mesh_data=None
             self.viewer.load(None,"无法读取三维网格")
         self.mesh_stamp=stamp
+        self.load_build_steps(mesh,mesh_data)
         self.part["values"]=["全部部件"]+self.viewer.names
         self.part.current(0)
         self.view_info.configure(text=f"{len(self.viewer.names)} 个部件    ·    左键旋转  ·  滚轮缩放  ·  右键平移")
@@ -1360,8 +1724,13 @@ class Workbench:
 
     def on_chat(self,_event=None):
         chat=self.selected_chat()
-        if (self.projection_request and self.projection_request[:3]!=(self.pid,self.active,chat.get("id") if chat else None)):
-            self.projection_request[-1].set()
+        composer_key=(self.pid,self.active or '@assistant',chat['id']) if chat else None
+        if composer_key!=self.composer_key:
+            if self.composer_key is not None:
+                self.input_drafts[self.composer_key]=self.input.get('1.0','end-1c')
+            self.input.delete('1.0','end')
+            self.input.insert('1.0',self.input_drafts.get(composer_key,''))
+            self.composer_key=composer_key
         self.chat_text.configure(state="normal");self.chat_text.delete("1.0","end")
         if chat:
             self.state.setdefault("last_chat",{})[self.active or "@assistant"]=self.convos.curselection()[0]
@@ -1396,6 +1765,7 @@ class Workbench:
         self.chat_info.configure(text=public_text(self.request_status if active_request else (feedback or context)))
         self.stop_btn.state(["!disabled" if active_request and not self.request[-1].is_set() else "disabled"])
         self.send_btn.state(["!disabled" if chat and not self.request else "disabled"])
+        self.refresh_task_view()
         if self.active in self.unknown:
             resume=self.recoverable_plan(chat)
             self.deepseek_build_btn.configure(text="继续上次建模" if resume else "在线读图建模")
@@ -1577,7 +1947,7 @@ class Workbench:
         if not chat or not chat.get("has_model"):
             return None
         if (self.active in self.unknown and self.request
-                and self.request is not self.projection_request and self.request[:3]==(self.pid,self.active or "@assistant",chat["id"])):
+                and not self.projection_request and self.request[:3]==(self.pid,self.active or "@assistant",chat["id"])):
             return None
         path=self.chat_output(self.pid,chat["id"])
         if not self.result_ready(path): return None
@@ -1816,10 +2186,7 @@ class Workbench:
         chat.pop("last_new_error",None)
         chat.pop("last_new_notice",None)
         index=self.convos.curselection()[0]
-        self.request=(pid,mid,token,stop)
-        self.request_status="正在调用本机建模工具…" if local else "正在连接在线助手…"
         if not local and not standard: self.input.delete("1.0","end")
-        self.refresh_chats(index);self.persist()
         settings,key=dict(self.config),self.session_keys.get(self.engine,"")
         receipts={}
         previous_build=chat.get("new_build_identity")
@@ -1831,7 +2198,7 @@ class Workbench:
                     return
             if kind=="built":
                 payload=(payload,editor_params)
-            self.events.put((kind,(pid,mid,token),payload))
+            self.events.put((kind,task.event_key,payload))
         def run():
             try:
                 if local:
@@ -1852,14 +2219,14 @@ class Workbench:
                         identity=previous_build
                     if local:
                         if build is None: raise ValueError("本机工具未返回构建回执。")
-                        if not stop.is_set(): self.events.put(("built",(pid,mid,token),(build,editor_params)))
+                        if not stop.is_set(): self.events.put(("built",task.event_key,(build,editor_params)))
                     elif verify is not None:
                         checked=self.check_new_receipt(verify,result_dir,actual_source,False)
                         if not identity or checked!=identity:
                             raise ValueError("本会话缺少与本次核验对应的构建回执。")
                         if not stop.is_set():
                             post("new_verified_identity",checked)
-                            self.events.put(("built",(pid,mid,token),(verify,editor_params)))
+                            self.events.put(("built",task.event_key,(verify,editor_params)))
                     elif build is not None:
                         post("model_notice","已收到构建回执，等待助手重新打开 STEP 核验同一方案。")
                     elif standard or not previous_verified:
@@ -1872,31 +2239,37 @@ class Workbench:
                 if key: msg=msg.replace(key,"[已隐藏]")
                 if fresh: msg=("本机对照建模失败。" if local else "在线请求失败。")+msg
                 post("reply",("error",msg))
-        threading.Thread(target=run,daemon=True).start()
+        task=Workbench.enqueue_task(self,(pid,mid,token),run,
+                                    label=source.name if source else chat['title'],stop=stop)
+        self.refresh_chats(index);self.persist()
+        Workbench.launch_tasks(self)
 
     def stop(self):
-        if self.request:
-            self.request[-1].set()
-            self.request_status="正在停止本次请求…"
-            self.on_chat()
+        key=self.current_task_key()
+        if key:self.stop_task(key)
+
+    def stop_task(self,key):
+        task=self._task_manager.cancel(key)
+        if task is None:return
+        if task.state=='cancelled':
+            pid,mid,token=task.key
+            chat=next((c for c in self.projects[pid]['chats'].get(mid,[]) if c['id']==token),None)
+            if chat:chat['messages'].append({'role':'error','content':'已取消排队，未启动建模。'})
+            self.persist();self.launch_tasks()
+        self.refresh_task_view();self.on_chat()
 
     def handle(self,kind,where,payload):
         if kind=="projection_done":
-            if self.projection_request is not where: return
-            self.projection_request=self.request=None
-            self.request_status=""
-            self.new_readout_stamp=None
-            self.on_chat()
-            if where[-1].is_set():
-                self.status.set("本地回投检查已停止。")
-            elif payload:
-                self.status.set("回投检查失败："+payload)
-                self.chat_info.configure(text="回投检查失败："+payload)
-            elif self.projection_sheet:
-                self.status.set("已重新打开 STEP 并完成回投检查。")
-                self.open_projection()
-            else:
-                self.status.set("回投检查已完成，当前可用的图纸配准或轮廓不足。详情见图纸依据。")
+            task=self._task_manager.event_task(where)
+            if task is None:return
+            visible=self.current_task_key()==task.key
+            stopped=task.stop.is_set()
+            detail='本地回投检查已停止。' if stopped else '回投检查失败：'+payload if payload else '已完成原图回投检查。'
+            self._task_manager.finish(where,'cancelled' if stopped else 'failed' if payload else 'finished',detail)
+            self.launch_tasks()
+            if visible:
+                self.new_readout_stamp=None;self.on_chat();self.status.set(detail)
+                if not stopped and not payload and self.projection_sheet:self.open_projection()
             return
         if kind=="drawing_preview":
             self.preview_tasks.discard(where)
@@ -1916,9 +2289,17 @@ class Workbench:
             self.persist()
             if mid==self.active and pid==self.pid: self.refresh_model()
             return
-        pid,mid,token=where
+        task=self._task_manager.event_task(where)
+        if task is None:return
+        pid,mid,token=task.key
         chat=next((c for c in self.projects[pid]["chats"].get(mid,[]) if c["id"]==token),None)
-        if not chat or self.request is None or where!=self.request[:3]: return
+        if not chat:return
+        if kind in ('task_crash','task_finished'):
+            chat['messages'].append({'role':'error','content':'任务意外结束，未收到完成回执。可在本会话继续。'})
+            self._task_manager.finish(where,'cancelled' if task.stop.is_set() else 'failed','未收到完成回执')
+            self.persist();self.launch_tasks()
+            if self.current_task_key()==task.key:self.on_chat()
+            return
         if kind=="bind":
             chat["frame_harness_session"]=payload;self.persist();return
         if kind=="new_build_identity":
@@ -1931,19 +2312,45 @@ class Workbench:
             self.persist();return
         if kind=="workflow":
             counts=payload.get("counts",{})
-            self.request_status=(f"正在核对图纸 · 已审 {counts.get('reviewed_sources',0)}/{counts.get('required_sources',0)} 条图证"
-                                 f" · 待判 {counts.get('pending',0)} 项")
-            if self.selected_chat() is chat and not self.request[-1].is_set():
-                self.chat_info.configure(text=public_text(self.request_status))
+            task.status=(f"正在核对图纸 · 已审 {counts.get('reviewed_sources',0)}/{counts.get('required_sources',0)} 条图证"
+                         f" · 待判 {counts.get('pending',0)} 项")
+            if self.current_task_key()==task.key and not task.stop.is_set():
+                self.chat_info.configure(text=public_text(task.status))
+            self.refresh_task_view()
             return
         if kind=="progress":
-            self.request_status=str(payload)
-            if self.selected_chat() is chat and not self.request[-1].is_set():
-                self.chat_info.configure(text=public_text(self.request_status))
+            task.status=str(payload)
+            if self.current_task_key()==task.key and not task.stop.is_set():
+                self.chat_info.configure(text=public_text(task.status))
+            self.refresh_task_view()
+            return
+        if kind=="build_step":
+            step=payload.get("step") or {}
+            title=step.get("title") or "正在建模"
+            detail=step.get("detail") or ""
+            idx=step.get("index",0)
+            task.status=f"实时建模 · 第 {idx} 步：{title}"
+            if self.current_task_key()==task.key and not task.stop.is_set():
+                self.stop_step_playback()
+                self._step_live=True
+                try:
+                    self.viewer.load(payload,"",preserve_camera=bool(self.viewer.names))
+                    active=step.get("active_part") or ""
+                    self.viewer.selected=self.viewer.names.index(active) if active in self.viewer.names else -1
+                    self.viewer.schedule()
+                    self.part["values"]=["全部部件"]+self.viewer.names
+                    self.part.current(0)
+                    self.step_count_lbl.configure(text=f"实时 · 步骤 {idx}")
+                    self.step_caption.configure(text=f"⚡ 实时建模中 · 第 {idx} 步：{title}"+(f" — {detail}" if detail and detail!=title else ""))
+                    self.view_info.configure(text=f"实时构建中（已生成 {len(self.viewer.names)} 个部件）    ·    左键旋转  ·  滚轮缩放  ·  右键平移")
+                except (OSError,KeyError,ValueError):
+                    pass
+                self.chat_info.configure(text=public_text(task.status))
+            self.refresh_task_view()
             return
         if kind=="activity":
             chat["messages"].append({"role":"tool","content":str(payload)})
-            self.request_status=str(payload)
+            task.status=str(payload)
         elif kind=="model_notice":
             chat["last_new_notice"]=payload
             chat["messages"].append({"role":"tool","content":payload})
@@ -1985,7 +2392,7 @@ class Workbench:
             chat["messages"].append({"role":"tool","content":message})
         elif kind=="reply":
             role,content=payload
-            if self.request[-1].is_set(): role,content="error","本次请求已停止。"
+            if task.stop.is_set(): role,content="error","本次请求已停止。"
             if role=="error" and chat.get("drawing_agent"):
                 chat.setdefault("has_model",False)
                 chat["last_new_error"]=content
@@ -1996,11 +2403,13 @@ class Workbench:
                     write(self.chat_output(pid,token).parent/"verified_chat.json",{"drawing":mid,"chat":chat})
                 except OSError as exc:
                     self.log(mid,"未能保存此会话的独立索引："+str(exc),pid)
-            self.request=None;self.request_status=""
+            self._task_manager.finish(where,'cancelled' if task.stop.is_set() else 'failed' if role=='error' else 'finished',
+                                      '已停止' if task.stop.is_set() else '请求失败' if role=='error' else '已完成，请查看该会话结果')
+            self.launch_tasks()
         else: return
         self.persist()
-        visible=self.selected_chat()
-        if kind=="reply" or (self.pid==pid and (self.active or "@assistant")==mid and visible and visible["id"]==token):
+        self.refresh_task_view()
+        if self.current_task_key()==task.key:
             self.on_chat()
 
     def pump(self):
@@ -2011,9 +2420,20 @@ class Workbench:
             if not self.closed: self.window.after(75,self.pump)
 
     def close(self):
-        if self.request: self.request[-1].set()
+        if self.closing:return
+        self.closing=True
+        self.stop_step_playback()
+        self._task_manager.cancel_all()
         self.live.close()
-        self.closed=True; self.persist(); self.window.destroy()
+        self.window.withdraw()
+        if self.task_window is not None and self.task_window.winfo_exists():self.task_window.withdraw()
+        deadline=time.monotonic()+5
+        def finish():
+            # Let each worker cancel its own Harness/CAD child before Python exits.
+            if self._task_manager.active and time.monotonic()<deadline:
+                self.window.after(80,finish);return
+            self.closed=True;self.persist();self.window.destroy()
+        finish()
 
 
 if __name__=="__main__":

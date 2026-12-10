@@ -6,7 +6,7 @@ import math
 import sys
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
-from frame_projection_edges import project_side_edges
+from frame_projection_edges import project_plane_edges, project_side_edges
 
 
 def reopened(parts,directory):
@@ -36,6 +36,23 @@ def has_circle(rows, x, z, r):
 
 
 class ProjectionEdges(unittest.TestCase):
+    def test_oblique_plane_has_registered_local_coordinates(self):
+        import FreeCAD as App, Part
+        from types import SimpleNamespace
+        u=(.6,0.,.8)
+        v=(0.,1.,0.)
+        shape=Part.makeBox(20,6,3)
+        transform=App.Matrix(.6,0.,-.8,100.,0.,1.,0.,-40.,.8,0.,.6,70.,0.,0.,0.,1.)
+        shape.transformShape(transform)
+        rows,errors=project_plane_edges([SimpleNamespace(Label='oblique',Shape=shape)],
+                                        (100.,-40.,70.),u,v,.5)
+        self.assertFalse(errors)
+        points=[p for row in rows for p in row['points']]
+        self.assertAlmostEqual(min(p[0] for p in points),0.,places=5)
+        self.assertAlmostEqual(max(p[0] for p in points),20.,places=5)
+        self.assertAlmostEqual(min(p[1] for p in points),0.,places=5)
+        self.assertAlmostEqual(max(p[1] for p in points),6.,places=5)
+
     def test_coincident_plate_edges_are_single_strokes_with_ambiguous_ownership(self):
         import FreeCAD as App, Part
 

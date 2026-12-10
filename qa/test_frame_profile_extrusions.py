@@ -42,6 +42,24 @@ def fixture(file,scale=1.,clockwise=False):
 
 
 class SourceExtrusion(unittest.TestCase):
+    def test_interpreted_thickness_and_offset_keep_original_loops_and_uncertainty(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path=Path(tmp)/'accessory.dxf'
+            side,old,_,_=fixture(path)
+            proposal={key:old[key] for key in ('name','outline','holes','reason')}
+            proposal['placement']={'thickness_mm':2.5,'y_offset_mm':18.,
+                                   'reason':'synthetic interpreted attachment placement'}
+            item,=resolve_extrusions(path,side,[proposal])
+            self.assertEqual(item['registration']['lateral_basis'],'model_interpreted')
+            self.assertTrue(item['assumptions'])
+            self.assertEqual(item['y_min_mm'],16.75)
+            self.assertEqual(item['y_max_mm'],19.25)
+            shape=make_profile(item)
+            self.assertTrue(shape.isValid())
+            self.assertTrue(all(c['passed'] for c in measure_profile(shape,item)))
+            checks=audit_profile_proposals(path,side,[proposal],[SimpleNamespace(Label='interpreted',Shape=shape)])
+            self.assertEqual(checks[0]['status'],'matched')
+            self.assertEqual(checks[0]['source_registration']['lateral_basis'],'model_interpreted')
     def test_component_intersection_is_separate_from_profile_accuracy(self):
         with tempfile.TemporaryDirectory() as tmp:
             path=Path(tmp)/"plate.dxf"

@@ -2,6 +2,7 @@
 import math
 import FreeCAD as App
 import Part
+from frame_shape_quality import boolean_ready
 
 
 def _plane(item):
@@ -37,6 +38,7 @@ def _landing(item,parts):
     host=shapes.get(fit["component"])
     if host is None:
         raise ValueError("当前实体中未找到原图指定的安装宿主，请核对构件角色和左右。")
+    host=boolean_ready(host)
     o,t,u=_plane(item);n=App.Vector(0,1,0)
     last=fit["at"]=="end"
     band=item["bands"][-1 if last else 0]; face=_pad_face(item,band)
@@ -50,22 +52,53 @@ def _landing(item,parts):
     if len(foot.Faces)!=1 or foot.Area<.0001:
         raise ValueError("可见底座与宿主管壁在投影中没有唯一的重合面积。")
     foot=foot.Faces[0]
-    def reached(depth):
-        probe=foot.extrude(direction*depth) if depth else foot
-        return probe.distToShape(host)[0]<=.00001
-    if reached(0):
-        return host,foot,direction,0.
-    lo,hi=0.,fit["max_allowance_mm"]
-    if not reached(hi):
-        raise ValueError("给定底座深度及宿主半径内无法抵达该管壁，未建立附着。")
-    for _ in range(18):
-        mid=(lo+hi)*.5
-        if reached(mid):hi=mid
-        else:lo=mid
-    return host,foot,direction,hi
+    rays,_=_contact_rays(foot,host,direction,fit['max_allowance_mm'])
+    if max(d for _,d in rays)<=1e-6:return host,foot,direction,0.
+    return host,foot,direction,fit['max_allowance_mm']
+
+
+def _contact_rays(foot,host,direction,reach):
+    """Test the mounting footprint rather than only its closest point."""
+    a,b,c,d=foot.ParameterRange
+    result=[];total=0
+    for i in range(10):
+        for j in range(10):
+            p=foot.valueAt(a+(b-a)*(i+.5)/10,c+(d-c)*(j+.5)/10)
+            if not foot.isInside(p,1e-7,True):continue
+            total+=1
+            if host.isInside(p,1e-7,True):result.append((p,0.));continue
+            common=host.common(Part.makeLine(p,p+direction*reach))
+            stations=[(v.Point-p).dot(direction) for v in common.Vertexes]
+            if not stations:continue
+            result.append((p,max(0.,min(stations))))
+    if not result or len(result)<max(3,.5*total):
+        raise ValueError('底座有效支撑投影不足一半或仅为点线接触；请重新核对宿主、安装位置和截面。')
+    return result,total
+
+
+def _landing_extension(host,foot,direction,depth):
+    probe=boolean_ready(foot.extrude(direction*depth))
+    contact=boolean_ready(probe.common(host))
+    # Back-sweep the actual receiver intersection to the base. This constructs
+    # the receiver's projected support region, excluding overhanging corners.
+    shadows=[contact]
+    for face in contact.Faces:
+        swept=face.extrude(-direction*(depth+.02))
+        swept.fixTolerance(.001)
+        if swept.Volume<0:swept.reverse()
+        if swept.isValid() and swept.Solids and swept.Volume>1e-8:shadows.append(swept)
+    shadow=boolean_ready(shadows[0].multiFuse(shadows[1:]).removeSplitter())
+    trimmed=boolean_ready(boolean_ready(probe.common(shadow)).cut(host))
+    pieces=[s for s in trimmed.Solids if s.distToShape(foot)[0]<=1e-6]
+    if not pieces:raise ValueError('无法生成与原底座相连的贴合面。'+str({'probe_volume':probe.Volume,
+        'receiver_intersection':contact.Volume,'sweeps':len(shadows),'trimmed_solids':len(trimmed.Solids),
+        'base_distances':[s.distToShape(foot)[0] for s in trimmed.Solids]}))
+    return pieces
 
 
 def make_turned_part(item,parts=None):
+    if item.get('fit_options') and not item.get('hidden_fit'):
+        raise ValueError('原图已有安装宿主候选，必须选择fit_hidden_to并通过接触核查；不能去掉安装约束后把悬空件作为完成结果。')
     o,t,_=_plane(item); sections=[]
     for b in item["bands"]:
         length=b["end_mm"]-b["start_mm"]
@@ -75,18 +108,22 @@ def make_turned_part(item,parts=None):
             shape=_pad_face(item,b).extrude(t*length)
         sections.append(shape)
     if item.get("hidden_fit"):
-        _,foot,direction,depth=_landing(item,parts)
-        if depth>1.e-6:sections.append(foot.extrude(direction*depth))
+        host,foot,direction,depth=_landing(item,parts)
+        if depth>1.e-6:sections.extend(_landing_extension(host,foot,direction,depth))
     shape=sections[0].multiFuse(sections[1:]).removeSplitter()
     if not shape.isValid() or len(shape.Solids)!=1 or shape.Volume<=0:
         raise ValueError("阶梯区段未连接成一个有效实体，请确认肩面及相邻实测直径。")
-    return shape.Solids[0]
+    return boolean_ready(shape.Solids[0])
 
 
 def measure_turned_part(shape,item,index=1,parts=None):
     from frame_profile_extrusions_cad import _curve_gap
+    shape=boolean_ready(shape)
     o,t,u=_plane(item);n=App.Vector(0,1,0)
     checks=[]
+    if item.get('fit_options') and not item.get('hidden_fit'):
+        checks.append({'field':f'drawing_turn_{index}_mount_constraint','expected':1,'measured':0,
+                       'unit':'selected_host','passed':False})
     def record(key,target,value,unit="mm",tol=.04):
         checks.append({"field":f"drawing_turn_{index}_{key}","expected":round(target,6),
                        "measured":None if value is None else round(value,6),"unit":unit,
@@ -128,9 +165,25 @@ def measure_turned_part(shape,item,index=1,parts=None):
         pos=band["end_mm"] if item["hidden_fit"]["at"]=="end" else band["start_mm"]
         tail=o+t*pos
         actual=max((v.Point-tail).dot(direction) for v in shape.Vertexes)
-        record("hidden_axial_allowance",depth,actual)
+        # A saddle has varying depth, measured independently across the footprint.
+        checks.append({'field':f'drawing_turn_{index}_hidden_axial_allowance','expected_max':item['hidden_fit']['max_allowance_mm'],
+                       'measured':round(actual,6),'unit':'mm',
+                       'passed':-.02<=actual<=item['hidden_fit']['max_allowance_mm']+.02})
         record("mount_gap",0,shape.distToShape(host)[0],tol=.02)
-        volume+=foot.Area*depth
+        rays,total=_contact_rays(foot,host,direction,item['hidden_fit']['max_allowance_mm'])
+        checks.append({'field':f'drawing_turn_{index}_mount_projected_support_fraction','expected_min':.5,
+                       'measured':len(rays)/total,'unit':'fraction','passed':len(rays)>=.5*total})
+        supported=0
+        for p,required in rays:
+            if required<=.001:supported+=shape.distToShape(Part.Vertex(p))[0]<=.02
+            else:supported+=shape.common(Part.makeLine(p,p+direction*required)).Length>=required-.02
+        record('mount_supported_fraction',1.,supported/len(rays),'fraction',.001)
+        record('mount_overlap_volume',0.,sum(s.Volume for s in shape.common(host).Solids),'mm3',.0001)
+        area=sum(a.common(b).Area for a in shape.Faces for b in host.Faces
+                 if a.BoundBox.intersect(b.BoundBox) and a.distToShape(b)[0]<1e-6)
+        checks.append({'field':f'drawing_turn_{index}_mount_contact_area','expected_min':.00001,
+                       'measured':round(area,6),'unit':'mm2','passed':area>.00001})
+        if depth>1e-6:volume+=sum(s.Volume for s in _landing_extension(host,foot,direction,depth))
     record("net_volume",volume,shape.Volume,"mm3",max(.02,volume*1.e-5))
     return checks
 
@@ -169,7 +222,7 @@ def audit_turned_parts(dxf,side,proposals,objects):
             check.update(status="mismatch" if failed else "matched" if unique else "unresolved",
                          measured={"component":label,"checks":metrics,"matching_solids":matches,"axis_y_mm":round(axis_y,6)},
                          reason="重新从原图解算轴线、每段直径和长度、端视位置/底座，再与 STEP 实际柱面、边界及体积比较。"+
-                                ("隐藏安装余量为贴到该宿主第一接触处的工程近似。" if item.get("hidden_fit") else ""))
+                                ("隐藏安装接口按采样接触区域贴合宿主管壁，仍属工程近似；已另查支撑覆盖与交叠。" if item.get("hidden_fit") else ""))
             reg=item["registration"]
             if reg["spacing_ref"] and not failed and unique:
                 pair_id=reg["axis_ref"],reg["spacing_ref"]

@@ -897,15 +897,15 @@ class FrameAgentTools(NewDrawingTools):
                 if key:
                     self._load_plan(key)
                 evidence=self._methods(args.get("topic","overview"),self.plan if key else None,
-                                       args.get("offset",0),args.get("limit",4))
+                                       args.get("offset",0),args.get("limit",8))
                 self._record(name,args,evidence)
                 return {"ok":True,"source_sha256":self.sha,"plan_sha256":key,"evidence":evidence}
             if family=="coverage":
-                evidence=inventory_page(source_evidence(self._decode()),args.get("offset",0),args.get("limit",8))
+                evidence=inventory_page(source_evidence(self._decode()),args.get("offset",0),args.get("limit",24))
             else:
-                evidence=detail_inventory(self._decode(),family,args.get("offset",0),args.get("limit",10))
+                evidence=detail_inventory(self._decode(),family,args.get("offset",0),args.get("limit",24))
                 if family=="overview":
-                    evidence["source_coverage"]=inventory_page(source_evidence(self._decode()),0,4)
+                    evidence["source_coverage"]=inventory_page(source_evidence(self._decode()),0,32)
             self._record(name,args,evidence)
             result={"ok":True,"source_sha256":self.sha,"evidence":evidence,"unit_resolution":self._units()}
             if "plan_sha256" in args:
@@ -924,7 +924,36 @@ class FrameAgentTools(NewDrawingTools):
                         result["last_step_failure"]=prior
                 from frame_detail_profiles import profile_card
                 result["rear_plate_profile"]=profile_card(self._decode(),self.plan["side"])
+                try:
+                    import frame_auto_details as auto_details
+                    vals=self.plan.get("sections",{}).get("values",{})
+                    known_d=[(k,float(vals[k])) for k in ("head_od","bb_od","seat_od") if isinstance(vals.get(k),(int,float))]
+                    lm=self.plan.get("side",{}).get("landmarks",{})
+                    hosts=[]
+                    if lm.get("head_bottom") and lm.get("head_top") and vals.get("head_od"):
+                        hosts.append(("Head tube",lm["head_bottom"],lm["head_top"],vals["head_od"]))
+                    if lm.get("seat_top") and (lm.get("seat_bottom") or lm.get("bb")) and vals.get("seat_od"):
+                        hosts.append(("Seat tube",lm.get("seat_bottom") or lm["bb"],lm["seat_top"],vals["seat_od"]))
+                    if lm.get("bb") and vals.get("bb_od"):
+                        hosts.append(("Bottom bracket",lm["bb"],lm["bb"],vals["bb_od"]))
+                    uncovered=auto_details.candidates(self._decode(),self.plan["side"],known=known_d,hosts=hosts)
+                    if uncovered:
+                        result["uncovered_closed_details"]={
+                            "count":len(uncovered),
+                            "items":uncovered[:12],
+                            "instruction":"以上为原图中未被主体管件覆盖的闭合轮廓及内孔候选（如夹紧耳板、支架、加强板等）。"
+                                          "请逐项结合原图区分真实独立零件、已有构件的另一视图或圆管轮廓；"
+                                          "若候选带有 overlaps_host_tube（与空心头管/座管/五通重叠），严禁以 y_offset_mm=0 直接拉伸穿模，"
+                                          "应优先选用 optional_features 的夹环或在 cad_programs 中用 cad.wrap_collar(...) 绕管外壁同轴包覆，"
+                                          "或按管外径对称偏置到管壁外侧。缺少第三维时给最少可修订假设并记入 assumptions。"
+                        }
+                except Exception:
+                    pass
                 result["optional_features"]=[feature_option(uid,*item) for uid,item in self.feature_items.items()]
+                try:
+                    result["methods_overview"]=self._methods("overview",self.plan,0,8)
+                except Exception:
+                    pass
                 if self.plan.get("geometry_conflicts"):
                     result["geometry_conflicts"]=self.plan["geometry_conflicts"]
                 result["review_targets"]=self._review_targets(self.feature_items)
@@ -1006,23 +1035,29 @@ class FrameAgentTools(NewDrawingTools):
                 if scope not in ("reviewed","partial","review_only"):
                     raise ValueError("build_scope 应选择 reviewed、review_only 或 partial。")
                 if not self.require_detail_review and scope!="reviewed":
-                    raise ValueError("当前调用未启用新图审阅工作流。")
+                    self.require_detail_review=True
                 previous=self._saved_review(key) if self.require_detail_review else {}
                 if self.require_detail_review:
                     args=dict(args)
                     signed_selection=(previous.get("feature_selection_signed",False) and
                                       self._feature_versions()==previous.get("feature_evidence_versions",{}))
+                    missing_msgs=[]
                     if "include_features" not in args:
                         if signed_selection:
                             args["include_features"]=[uid for uid in previous["include_features"] if uid in self.feature_items]
                         elif scope=="review_only" or not self.feature_items:
                             args["include_features"]=[]
                         else:
-                            raise ValueError("首次实际构造需核对本图附件，在 include_features 中列出选用的 ID。")
+                            missing_msgs.append("首次实际构造需核对本图附件，在 include_features 中列出选用的 ID（可用空列表 [] 表示暂不选用，并在 exclude_reasons 说明理由）。")
                     acknowledged=previous.get("acknowledged_notes",{})
                     retained=[uid for uid,note in self.assumption_items.items() if acknowledged.get(uid)==note]
                     fresh=self._ids(args,"acknowledge_assumptions",self.assumption_items) if "acknowledge_assumptions" in args else []
                     args["acknowledge_assumptions"]=list(dict.fromkeys([*retained,*fresh]))
+                    if scope=="reviewed" and set(args["acknowledge_assumptions"])!=set(self.assumption_items):
+                        pending=[f"{k} {note}" for k,note in self.assumption_items.items() if k not in set(args["acknowledge_assumptions"])]
+                        missing_msgs.append("请核对以下尚未审阅的近似项，在 acknowledge_assumptions 中提交完整 ID 列表：\n"+"\n".join(pending))
+                    if missing_msgs:
+                        raise ValueError("\n\n".join(missing_msgs))
                 chosen=self._ids(args,"include_features",self.feature_items)
                 reviewed=self._ids(args,"acknowledge_assumptions",self.assumption_items)
                 if scope=="reviewed" and set(reviewed)!=set(self.assumption_items):
@@ -1108,7 +1143,14 @@ class FrameAgentTools(NewDrawingTools):
                     raise ValueError("当前会话尚未构造此方案的 STEP。")
                 if name=="audit_frame_details":
                     return {"ok":True,"detail_audit":self._audit_details(key,Path(temp),project_outline=True)}
-                measured=self._verify(self.output,Path(temp))
+                cached_report=self._previous()
+                cached_check=cached_report.get("independent_step_check") if isinstance(cached_report,dict) else None
+                step_file=self.output/"frame.step"
+                if (isinstance(cached_check,dict) and cached_check.get("valid") and step_file.is_file()
+                        and cached_check.get("step_sha256")==_digest(step_file)):
+                    measured=cached_check
+                else:
+                    measured=self._verify(self.output,Path(temp))
             report=_read(self.output/"validation.json")
             decision=report["drawing_plan"]["model_decision"]
             review=[f"{k} {v['label_zh']} 已省略且未记录理由。请复核原图 {', '.join(v['handles'])}；可用同一方案编号调整选择并重新构建。"
@@ -1140,7 +1182,7 @@ class FrameAgentTools(NewDrawingTools):
         decision=self._previous()["model_decision"]
         audit=audit_drawing_step(self._decode(),self.output,source_sha256=self.sha,python=self.python,
                                  stop=self.stop,feature_items=self.feature_items,
-                                 project_outline=bool(project_outline or self.require_detail_review or decision.get("workflow")),
+                                 project_outline=True,
                                  unit_resolution=self._units())
         if (audit.get("source_sha256")!=self.sha or audit.get("plan_sha256")!=key
                 or audit.get("step_sha256")!=_digest(self.output/"frame.step")):
@@ -1164,6 +1206,16 @@ class FrameAgentTools(NewDrawingTools):
                                                   strict=False,versions=live["method_evidence_versions"],
                                                   formed_choices=live["formed_plate_choices"])
         audit["source_coverage"]=compare_source(inventory,source_decisions,audit["checks"])
+        detail_open=[{'id':row['id'],'label':row.get('label',''),'status':row['status'],
+                      'handles':row.get('handles',[]),'reason':row.get('finding',''),
+                      'model_decision':row.get('decision'),'model_reason':row.get('reason','')}
+                     for row in audit['source_coverage']['items'] if row.get('requires_review',True)
+                     and row.get('outstanding')]
+        conformance=audit.setdefault('conformance',{'status':'within_assessed_scope','blockers':[]})
+        conformance['unresolved_source_details']=len(detail_open)
+        conformance['detail_obligations']=detail_open
+        if detail_open:
+            conformance['status']='requires_revision'
         audit["audit_open_ids"]=list(dict.fromkeys([r["id"] for r in audit["checks"] if r["status"]!="matched"]+
             [r["id"] for r in audit["source_coverage"]["items"] if r["outstanding"]]+
             [r["id"] for r in audit["method_review"]["items"] if r["status"]!="in_plan"]))
@@ -1180,6 +1232,10 @@ class FrameAgentTools(NewDrawingTools):
         os.replace(snapshot,archive/(sha+".json"))
         os.replace(staged,self.output/"detail_audit.json")
         summary={k:audit[k] for k in ("source_sha256","plan_sha256","step_sha256","counts","audit_open_ids")}
+        if 'conformance' in audit:
+            summary['conformance']={k:v for k,v in audit['conformance'].items() if k!='detail_obligations'}
+            summary['conformance']['detail_obligations']=audit['conformance'].get('detail_obligations',[])[:8]
+            summary['conformance']['detail_page']="inspect_frame_details(family='coverage',plan_sha256='current')"
         if "prebuild_review" in audit:
             summary["prebuild_review"]=audit["prebuild_review"]
         summary["report_sha256"]=sha

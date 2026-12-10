@@ -8,12 +8,13 @@ from frame_drawing_drills import RADIAL_DRILL_SCHEMA, drill_refs, resolve_drills
 from frame_drawing_turns import TURNED_PART_SCHEMA, turned_refs, resolve_turned_parts
 from frame_drawn_tube_sections import DRAWN_SECTION_SCHEMA, section_refs, resolve_drawn_sections
 from frame_profile_extrusions import PROFILE_EXTRUSION_SCHEMA, resolve_extrusions
+from frame_cad_programs import CAD_PROGRAM_SCHEMA, resolve_programs, program_refs
 
 
 SCHEMAS={"pivot_carriers":PIVOT_SCHEMA,"eye_links":EYE_LINK_SCHEMA,"profile_extrusions":PROFILE_EXTRUSION_SCHEMA,"turned_parts":TURNED_PART_SCHEMA,
-         "radial_drills":RADIAL_DRILL_SCHEMA,"drawn_tube_sections":DRAWN_SECTION_SCHEMA}
+         "radial_drills":RADIAL_DRILL_SCHEMA,"drawn_tube_sections":DRAWN_SECTION_SCHEMA,"cad_programs":CAD_PROGRAM_SCHEMA}
 PREFIXES={"pivot_carriers":"pivot","eye_links":"eye-link","profile_extrusions":"profile","turned_parts":"turned","radial_drills":"drill",
-          "drawn_tube_sections":"section"}
+          "drawn_tube_sections":"section","cad_programs":"program"}
 DESCRIPTIONS={
     "pivot_carriers":"有原图两个视向支持的偏心枢轴套、配对衬套及孔板",
     "eye_links":"主视安装、由两眼和轴向宽长宽尺寸配准的弹簧组件",
@@ -21,6 +22,7 @@ DESCRIPTIONS={
     "turned_parts":"轴对称车削件，每个有据的安装位分别提交",
     "radial_drills":"已定位在宿主管件上的径向钻孔",
     "drawn_tube_sections":"用图示真实闭环替换指定直管的近似截面",
+    "cad_programs":"由建模模型提交的通用几何程序，可组合任意平面上的轮廓拉伸、旋转、扫掠、放样、局部布尔切除",
 }
 
 
@@ -31,13 +33,13 @@ def array_schema(key):
 
 def _extrusion_refs(proposal):
     return [*proposal["outline"],*(e for loop in proposal["holes"] for e in loop),
-            proposal["span"],proposal["axis"],*proposal.get("hand_labels",[])]
+            *(proposal[key] for key in ('span','axis') if key in proposal),*proposal.get("hand_labels",[])]
 
 
 def validate_extensions(extensions):
     refs=set()
     readers={"pivot_carriers":pivot_refs,"eye_links":eye_link_refs,"profile_extrusions":_extrusion_refs,"turned_parts":turned_refs,
-             "radial_drills":drill_refs,"drawn_tube_sections":section_refs}
+             "radial_drills":drill_refs,"drawn_tube_sections":section_refs,"cad_programs":program_refs}
     for key,items in extensions.items():
         if key not in readers:
             raise ValueError(f"未知的图纸操作：{key}")
@@ -49,9 +51,24 @@ def validate_extensions(extensions):
     return refs
 
 
+def section_sizes(side, sections):
+    """Every section size the plan already registered, for the tube/plate reading guard."""
+    known=[]
+    for key, value in (sections or {}).get("values", {}).items():
+        if any(tag in key for tag in ("od", "width", "height", "dia", "bore", "spacing")):
+            known.append((key, value))
+    for key, value in (side or {}).get("dimensions", {}).items():
+        if isinstance(value, (int, float)) and any(tag in key for tag in ("od", "width", "height", "dia", "bore")):
+            known.append((key, value))
+    return known
+
+
 def resolve_extensions(path,side,sections,proposal,*,restoring=False):
     """Apply explicitly selected finished sections before registering operations on their hosts."""
     resolved={}
+    if proposal.get('cad_programs'):
+        resolved['cad_programs']=resolve_programs(path,proposal['cad_programs'],
+            unit_scale=side.get('drawing_unit_to_mm',1),known=section_sizes(side,sections))
     if proposal.get("pivot_carriers"):
         resolved["pivot_carriers"]=resolve_pivot_carriers(path,side,proposal["pivot_carriers"])
     if proposal.get("eye_links"):

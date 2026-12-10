@@ -272,15 +272,18 @@ def measure_fittings(plan, params, shapes):
                                'passed':abs(measured-expected)<.08})
     for item in plan.get('fittings',[]):
         if item['kind']!='seat_mouth_slot':continue
-        shape=shapes['Seat tube']; top,x,z,sign,_=_slot_axes(item,params)
+        shape=shapes['Seat tube']; top,x,z,sign,shift=_slot_axes(item,params)
+        _,edge,mid,tip=item['slot_profile_uz']
+        points=[top+x*(u+shift)+z*axial for u,axial in (edge,mid,tip)]
+        expected_center=Part.Arc(*points).toShape().Curve.Center
         # A rounded relief must be present on the expected side and at its lip
         # station. A same-radius fillet elsewhere cannot credit this operation.
         radii=[]
         for face in shape.Faces:
             surf=face.Surface
             if surf.TypeId!='Part::GeomCylinder' or abs(surf.Axis.y)<.9999:continue
-            radial=(surf.Center-top).dot(x)*sign
-            if abs(radial-params['seat_od']/2)>.15:continue
+            delta=surf.Center-expected_center
+            if math.hypot(delta.dot(x),delta.dot(z))>.15:continue
             depth=-(surf.Center-top).dot(z)+surf.Radius
             radii.append((depth,surf.Radius))
         depth,radius=min(radii,key=lambda pair:abs(pair[0]-item['slot_depth_mm']),default=(0.,0.))

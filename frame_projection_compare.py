@@ -1,7 +1,6 @@
 """Registered, bidirectional comparison of a drawing side view and visible edges of a reopened STEP."""
 from collections import Counter,defaultdict
 import math
-import re
 
 import numpy as np
 from scipy.spatial import cKDTree
@@ -15,8 +14,6 @@ _PITCH = .5
 _MAX_LENGTH = 70000.  # millimetres in one view, before allocating a comparison grid
 _MAX_EDGES = 4000
 _ANGULAR_COS = math.cos(math.radians(30))
-_DECORATION = re.compile(r"图框|圖框|标题|標題|尺寸|标注|標註|中心|投影线|投影線|构造|構造|"
-    r"defpoints|title.?block|border|hatch|construction|annotation|leader|(^|[ _-])(?:dim(?:ension)?s?|notes?)(?:$|[ _-])",re.I)
 
 
 def _summary(status, reason):
@@ -185,9 +182,7 @@ def _source_edges(plan,rows,origin,factors,bounds):
         if row["type"] not in ("LINE","ARC","CIRCLE","ELLIPSE","LWPOLYLINE","POLYLINE","SPLINE"):
             excluded["annotation_or_non_curve"]+=1
             continue
-        styles=[row.get("effective_layer",""),row.get("effective_linetype","")]
-        styles.extend(str(node.get("block",""))+" "+str(node.get("effective_layer","")) for node in row.get("insert_path",[]))
-        if _edge_style(row)!="edge" or _DECORATION.search(" ".join(styles)):
+        if _edge_style(row)!="edge":
             excluded["axis_hidden_annotation_or_border"]+=1
             continue
         pts=_curve(row,origin,factors)

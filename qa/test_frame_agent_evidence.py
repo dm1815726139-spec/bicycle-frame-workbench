@@ -131,6 +131,14 @@ def mcp_survey(source, folder, query):
 
 
 class EvidenceTest(unittest.TestCase):
+    def test_dimension_and_projector_styles_are_not_material_edges(self):
+        for layer in ('DIMENSIONS','尺寸','投影线','construction'):
+            self.assertEqual(evidence._edge_style({'type':'LINE','effective_layer':layer}), 'annotation')
+        self.assertEqual(evidence._edge_style({'type':'LINE','effective_layer':'0',
+                         'insert_path':[{'block':'DIMENSION'}]}), 'annotation')
+        self.assertEqual(evidence._edge_style({'type':'LINE','effective_linetype':'CENTER'}), 'axis')
+        self.assertEqual(evidence._edge_style({'type':'LINE','effective_linetype':'CONTINUOUS'}), 'edge')
+
     def setUp(self):
         self.temp=tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
