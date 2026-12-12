@@ -71,24 +71,35 @@ def wrap_collar(start, end, host_od, wall, ear_dir=None, ear_length=0., ear_heig
     lateral = lateral / lateral.Length
     r_inner = float(host_od) * 0.5
     h_ear = float(ear_height) if ear_height > 0 else length
+    r_tip = h_ear * 0.5
+    # Center of the rounded semicircular ear tip (and bolt bore)
+    bore_dist = r_inner + float(wall) + max(0.0, float(ear_length) - r_tip)
     root_offset = r_inner + float(wall) * 0.35
-    total_len = float(ear_length) + float(wall) * 0.65
-    box = Part.makeBox(total_len, float(ear_thickness), h_ear)
-    box.translate(App.Vector(root_offset, -float(ear_thickness) * 0.5, -h_ear * 0.5))
+    straight_len = max(1.0, bore_dist - root_offset)
+    # Build ear in local frame (radial=X, lateral=Y, axis=Z) with rounded semicircular tip
+    box = Part.makeBox(straight_len, float(ear_thickness), h_ear)
+    box.translate(App.Vector(root_offset, -float(ear_thickness) * 0.5, -r_tip))
+    tip_cyl = Part.makeCylinder(
+        r_tip, float(ear_thickness),
+        App.Vector(bore_dist, -float(ear_thickness) * 0.5, 0.0),
+        App.Vector(0.0, 1.0, 0.0),
+    )
+    local_ear = fuse(box, tip_cyl)
     mat = App.Matrix()
     mat.A11, mat.A21, mat.A31 = radial.x, radial.y, radial.z
     mat.A12, mat.A22, mat.A32 = lateral.x, lateral.y, lateral.z
     mat.A13, mat.A23, mat.A33 = axis.x, axis.y, axis.z
     mat.A14, mat.A24, mat.A34 = mid.x, mid.y, mid.z
-    ear = box.transformGeometry(mat)
+    ear = local_ear.transformGeometry(mat)
     body = fuse(sleeve, ear)
     body = cut(body, solid_cylinder(p0 - axis * 5.0, p1 + axis * 5.0, float(host_od)))
     if gap > 0:
-        slot = Part.makeBox(total_len + r_inner + 4.0, float(gap), max(length, h_ear) + 4.0)
+        slot_len = bore_dist + r_tip - r_inner + 4.0
+        slot = Part.makeBox(slot_len, float(gap), max(length, h_ear) + 4.0)
         slot.translate(App.Vector(r_inner - 1.0, -float(gap) * 0.5, -max(length, h_ear) * 0.5 - 2.0))
         body = cut(body, slot.transformGeometry(mat))
     if ear_bore > 0:
-        bore_center = mid + radial * (r_inner + float(wall) + float(ear_length) * 0.5)
+        bore_center = mid + radial * bore_dist
         span = max(float(ear_thickness), outer_od) + 4.0
         bolt = solid_cylinder(bore_center - lateral * (span * 0.5), bore_center + lateral * (span * 0.5), float(ear_bore))
         body = cut(body, bolt)

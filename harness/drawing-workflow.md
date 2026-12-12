@@ -10,7 +10,7 @@
      - 对工作台已在 `optional_features` 中检出的真实物理附件（如 `fitting-*` 座口夹环、走线座，`bridge-*` 后叉桥管/连接板等），**除非有明确图证证明其为非实体标注符号（如引线箭头），否则默认纳入 `include_features` 或用更贴合原图的 `cad_programs` 构造**——禁止仅因缺少第二视图的横向厚度标注就把图上明确画出的夹环、走线座或耳板整件排除。
      - 核对 `inspect_frame_details(plan_sha256='current')` 返回的 `uncovered_closed_details` 与 `conformance.detail_obligations`。
      - **管件上的圆形默认按贯穿通孔建模**：核对 `inspect_frame_details(plan_sha256='current')` 返回的 `on_tube_through_holes`。凡落在管件轮廓上的圆形（且图纸未另以端视/剖视明确限定为盲孔或单壁孔时），**默认按贯穿该管件的通孔建模**，在 `cad_programs` 中通过 `replacements[管件名] = cad.through_hole(existing[管件名], (x, z), d)` 实际钻通（默认沿横向 Y 轴贯穿双壁），并在 `assumptions` 中注明“管上圆孔按贯穿通孔加工”。
-     - **严禁穿模阻断空心管孔**：任何附着在空心头管、座管或五通上的夹环、卡箍、套筒或耳板，**绝对禁止**以 `y_offset_mm=0` 直接拉伸穿入空心管内部！包覆管件的结构应优先选用 `optional_features` 夹环，或在 `cad_programs` 中调用 `cad.wrap_collar(start, end, host_od, wall, ear_dir=..., ear_length=..., ear_height=..., ear_thickness=..., ear_bore=..., gap=...)` 绕管外壁同轴包覆；纯外贴耳板则应对称偏置到管壁外侧（`|y_offset_mm| >= R_tube + thickness/2`）。`verify_frame` 会对空心管内孔干涉执行强校验，穿模即判定不通过。
+     - **严禁穿模阻断空心管孔，且斜管上的夹环/耳板必须沿管轴正交对齐**：任何附着在空心头管、座管或五通上的夹环、卡箍、套筒或耳板，**绝对禁止**以 `y_offset_mm=0` 直接拉伸穿入空心管内部，也**禁止用世界坐标 `Part.makeBox` 手拼斜管上的方耳**（会导致耳板歪斜且呈直角方框）。包覆管件的夹环与圆弧耳板请**直接调用 `cad.wrap_collar(start, end, host_od, wall, ear_dir=..., ear_length=..., ear_height=..., ear_thickness=..., ear_bore=..., gap=...)`**，工具会自动沿管件真实倾角生成同轴空心套筒与圆弧耳头；纯外贴耳板则应对称偏置到管壁外侧（`|y_offset_mm| >= R_tube + thickness/2`）。`verify_frame` 会对空心管内孔干涉执行强校验，穿模即判定不通过。
    - **禁止退化交付**：不得为消除单次报错而删除已验证成功的变截面或有效细节、退回旧草模。
    - 按 physical_markers 和投影差异回查原图，区分遮挡、简化画法与真实错件；可定位的修订后重新构建、重新回投同一处，比较前后实测。
 6. **报告。** 区分模型中实测通过的细节、已建但只能暂估的细节、尚未生成的细节。对待核项说明位置、依据和对模型的影响。能先交付主体时自动推进，只在真正阻断建模且原图无法解答时提出具体问题。
