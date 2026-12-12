@@ -1066,6 +1066,49 @@ def verify(directory):
                                    "detail":f"{pname} 穿入了空心 {tname} 内孔（侵入 {intrusion:.1f} mm³）。"
                                             "包覆管件的夹环/套筒应使用 optional_features 夹环或 cad.wrap_collar(...) 绕管外壁同轴包覆；"
                                             "外贴耳板应对称偏置到管壁外侧（|y_offset_mm| >= R_tube + thickness/2）或裁去管内材料，严禁穿模。"})
+        # Physical junction guard: a front main tube joining the BB must not punch through the rear wall of the seat tube.
+        if landmark.get("bb") and landmark.get("seat_top"):
+            bb_xz=xz(landmark["bb"])
+            st_xz=xz(landmark["seat_top"])
+            s_dir=unit(st_xz-bb_xz)
+            s_fwd=App.Vector(s_dir.z,0,-s_dir.x)
+            if s_fwd.x<0:
+                s_fwd=-s_fwd
+            seat_r=params["seat_od"]*0.5
+            bb_r=params["bb_od"]*0.5
+            for idx_m,mem in enumerate(plan["side"].get("members",[]),1):
+                if mem.get("role")!="main":
+                    continue
+                pts_m=mem.get("path") or []
+                if len(pts_m)<2:
+                    continue
+                p_a,p_b=xz(pts_m[0]),xz(pts_m[-1])
+                near_bb=min((p_a-bb_xz).Length,(p_b-bb_xz).Length)<=params["bb_od"]*1.2
+                far_front=max(p_a.x,p_b.x)>bb_xz.x+60.0
+                if not (near_bb and far_front):
+                    continue
+                pname=f"{idx_m:02d} {mem['name']}"
+                pshape=shapes.get(pname)
+                if pshape is None:
+                    continue
+                min_fwd=None
+                for vtx in pshape.Vertexes:
+                    vp=vtx.Point
+                    if vp.z<=bb_xz.z+bb_r*0.2:
+                        continue
+                    rel=App.Vector(vp.x-bb_xz.x,0,vp.z-bb_xz.z)
+                    if rel.Length>bb_r*3.0:
+                        continue
+                    fd=rel.dot(s_fwd)
+                    if min_fwd is None or fd<min_fwd:
+                        min_fwd=fd
+                if min_fwd is not None and min_fwd<-(seat_r+0.8):
+                    overshoot=-(min_fwd+seat_r)
+                    checks.append({"field":f"bb_junction_protrusion {pname}","expected":0.0,
+                                   "measured":round(overshoot,2),"unit":"mm","passed":False,
+                                   "detail":f"{pname} 在五通/座管交界处穿透座管背侧伸出 {overshoot:.2f} mm 悬空余料。"
+                                            "请核对原图该管靠近五通的双壁收口外形，改用 side_walls:{first:[...],second:[...]} "
+                                            "构造变截面空心管，并核实管端起点不超过五通中心。"})
         groups=connection_groups(shapes)
         checks.extend(fittings.measure_fittings(plan,params,shapes))
         forming=any(c["station_basis"]!="defer" for c in plan.get("model_decision",{}).get("formed_plate_choices",[]))
