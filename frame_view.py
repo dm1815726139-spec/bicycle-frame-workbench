@@ -4,6 +4,7 @@ The Win32 child only paints. Its Tk parent receives mouse input through
 Tk's own event loop, including mouse capture while dragging.
 """
 import math
+import os
 import sys
 import tkinter as tk
 
@@ -13,15 +14,22 @@ try:
     import vtkmodules.vtkRenderingOpenGL2
     from vtkmodules.util.numpy_support import numpy_to_vtk, numpy_to_vtkIdTypeArray, vtk_to_numpy
     from vtkmodules.vtkCommonCore import vtkPoints, vtkIdTypeArray
-    from vtkmodules.vtkCommonDataModel import vtkCellArray, vtkPolyData
+    from vtkmodules.vtkCommonDataModel import vtkCellArray, vtkLine, vtkPolyData
     from vtkmodules.vtkFiltersCore import vtkPolyDataNormals, vtkTriangleMeshPointNormals
     from vtkmodules.vtkRenderingAnnotation import vtkAxesActor
-    from vtkmodules.vtkRenderingCore import (vtkActor, vtkLightKit, vtkPolyDataMapper,
-                                              vtkRenderer, vtkRenderWindow)
+    from vtkmodules.vtkRenderingCore import (vtkActor, vtkBillboardTextActor3D, vtkLightKit,
+                                              vtkPolyDataMapper, vtkRenderer, vtkRenderWindow)
     import vtkmodules.vtkRenderingFreeType
     _import_error = ""
 except (ImportError, OSError) as error:
     _import_error = str(error)
+
+
+def _cad_font_file():
+    for candidate in (r"C:\Windows\Fonts\msyh.ttc", r"C:\Windows\Fonts\simhei.ttf", r"C:\Windows\Fonts\arial.ttf"):
+        if os.path.isfile(candidate):
+            return candidate
+    return ""
 
 
 _ORIENTATIONS = {"轴测": (.40,.27), "侧视": (0.,0.), "俯视": (0.,math.pi/2), "正视": (math.pi/2,0.)}
@@ -59,6 +67,10 @@ class FrameView(tk.Frame):
         self._applied_selection = None
         self._parts = []
         self._name_indices = {}
+        self._dim_data = []
+        self._dim_actors = []
+        self.show_dimensions = False
+        self._font_file = _cad_font_file()
         self.message = "选择车型后可查看三维模型"
         self._status = tk.Label(self, bg="#edf2f5", fg="#526a7a", justify="center",
                                 wraplength=360, font=("Microsoft YaHei UI",10))
@@ -145,6 +157,9 @@ class FrameView(tk.Frame):
         rw.SetSize(w,h)
         for item in self._parts:
             self.renderer.AddActor(item["actor"])
+        for actor in self._dim_actors:
+            self.renderer.AddActor(actor)
+            actor.SetVisibility(bool(self.show_dimensions))
         rw.Initialize()
         self._route_input_to_host()
         if not rw.SupportsOpenGL():
@@ -247,6 +262,155 @@ class FrameView(tk.Frame):
         cam2.ParallelProjectionOn()
         cam2.SetParallelScale(1.35)
         self._marker.ResetCameraClippingRange()
+
+    def _clear_dim_actors(self):
+        if self.renderer:
+            for actor in self._dim_actors:
+                self.renderer.RemoveActor(actor)
+        self._dim_actors = []
+
+    def _build_dim_actors(self):
+        self._clear_dim_actors()
+        if self._backend_error or not self._dim_data:
+            return
+        from collections import defaultdict
+        by_color = defaultdict(list)
+        text_actors = []
+
+        def add_arrow(seg_list, tip, back_dir, perp_dir, size=7.5, width=2.5):
+            p = np.asarray(tip, dtype=float)
+            b = np.asarray(back_dir, dtype=float)
+            n = np.asarray(perp_dir, dtype=float)
+            base = p + b * size
+            seg_list.append((p, base + n * width))
+            seg_list.append((p, base - n * width))
+
+        try:
+            dpi_scale = max(1.0, float(self.winfo_fpixels("1i")) / 96.0)
+        except Exception:
+            dpi_scale = 1.0
+        font_px = max(18, min(30, int(round(18 * dpi_scale))))
+
+        for item in self._dim_data:
+            col = tuple(item.get("color") or (0.11, 0.36, 0.66))
+            segs = by_color[col]
+            kind = item.get("kind")
+            if kind == "linear":
+                p1 = np.asarray(item["p1"], dtype=float)
+                p2 = np.asarray(item["p2"], dtype=float)
+                q1 = np.asarray(item["q1"], dtype=float)
+                q2 = np.asarray(item["q2"], dtype=float)
+                # Extension lines with slight CAD gap & overshoot
+                for a, b in ((p1, q1), (p2, q2)):
+                    v = b - a
+                    L = float(np.linalg.norm(v))
+                    if L > 2.0:
+                        u = v / L
+                        segs.append((a + u * min(2.0, L * 0.15), b + u * 3.0))
+                # Dimension line + arrowheads
+                dv = q2 - q1
+                dL = float(np.linalg.norm(dv))
+                if dL > 1e-3:
+                    segs.append((q1, q2))
+                    u = dv / dL
+                    # Perpendicular in XZ plane (or Z if dimension is along Y)
+                    if abs(u[1]) > 0.7:
+                        perp = np.array([0.0, 0.0, 1.0])
+                    else:
+                        perp = np.array([-u[2], 0.0, u[0]])
+                    n_len = float(np.linalg.norm(perp))
+                    if n_len > 1e-6:
+                        perp = perp / n_len
+                        arr = min(8.0, max(3.2, dL * 0.18))
+                        add_arrow(segs, q1, u, perp, size=arr, width=arr * 0.34)
+                        add_arrow(segs, q2, -u, perp, size=arr, width=arr * 0.34)
+            elif kind == "leader":
+                p1 = np.asarray(item["p1"], dtype=float)
+                tp = np.asarray(item["text_pos"], dtype=float)
+                dv = tp - p1
+                dL = float(np.linalg.norm(dv))
+                if dL > 1e-3:
+                    segs.append((p1, tp))
+                    u = dv / dL
+                    ref = np.array([0.0, 0.0, 1.0]) if abs(u[2]) < 0.85 else np.array([1.0, 0.0, 0.0])
+                    perp = np.cross(u, ref)
+                    n_len = float(np.linalg.norm(perp))
+                    if n_len > 1e-6:
+                        perp = perp / n_len
+                        arr = min(7.5, max(3.0, dL * 0.24))
+                        add_arrow(segs, p1, u, perp, size=arr, width=arr * 0.34)
+
+            label_text = str(item.get("text") or "").strip()
+            tpos = item.get("text_pos")
+            if label_text and tpos:
+                ta = vtkBillboardTextActor3D()
+                ta.SetInput(label_text)
+                ta.SetPosition(float(tpos[0]), float(tpos[1]), float(tpos[2]))
+                tp = ta.GetTextProperty()
+                if self._font_file:
+                    tp.SetFontFamily(4)  # VTK_FONT_FILE
+                    tp.SetFontFile(self._font_file)
+                tp.SetFontSize(font_px)
+                tp.SetBold(True)
+                tp.SetColor(*col)
+                tp.SetJustificationToCentered()
+                tp.SetVerticalJustificationToCentered()
+                tp.SetBackgroundColor(0.985, 0.992, 1.0)
+                tp.SetBackgroundOpacity(0.88)
+                tp.FrameOn()
+                tp.SetFrameColor(*col)
+                tp.SetFrameWidth(1)
+                ta.SetVisibility(bool(self.show_dimensions))
+                text_actors.append(ta)
+
+        line_actors = []
+        for col, segs in by_color.items():
+            if not segs:
+                continue
+            pts = vtkPoints()
+            lines = vtkCellArray()
+            for a, b in segs:
+                i0 = pts.InsertNextPoint(float(a[0]), float(a[1]), float(a[2]))
+                i1 = pts.InsertNextPoint(float(b[0]), float(b[1]), float(b[2]))
+                ln = vtkLine()
+                ln.GetPointIds().SetId(0, i0)
+                ln.GetPointIds().SetId(1, i1)
+                lines.InsertNextCell(ln)
+            poly = vtkPolyData()
+            poly.SetPoints(pts)
+            poly.SetLines(lines)
+            mapper = vtkPolyDataMapper()
+            mapper.SetInputData(poly)
+            actor = vtkActor()
+            actor.SetMapper(mapper)
+            prop = actor.GetProperty()
+            prop.SetColor(*col)
+            prop.SetLineWidth(2.2)
+            prop.SetLighting(False)
+            actor.SetVisibility(bool(self.show_dimensions))
+            line_actors.append(actor)
+
+        self._dim_actors = line_actors + text_actors
+        if self.renderer:
+            for actor in self._dim_actors:
+                self.renderer.AddActor(actor)
+
+    def set_dimensions(self, dimensions):
+        self._dim_data = list(dimensions or ())
+        if self.show_dimensions:
+            self._build_dim_actors()
+        else:
+            self._clear_dim_actors()
+        self.schedule()
+
+    def set_show_dimensions(self, visible):
+        flag = bool(visible)
+        self.show_dimensions = flag
+        if flag and not self._dim_actors and self._dim_data:
+            self._build_dim_actors()
+        for actor in self._dim_actors:
+            actor.SetVisibility(flag)
+        self.schedule()
 
     def set_view(self, orientation):
         self._yaw,self._pitch = _ORIENTATIONS[orientation]

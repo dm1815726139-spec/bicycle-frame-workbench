@@ -95,6 +95,33 @@ def wrap_collar(start, end, host_od, wall, ear_dir=None, ear_length=0., ear_heig
     return body
 
 
+def through_hole(shape, center, diameter, axis=(0., 1., 0.)):
+    """Drill a clean through-hole completely through a tube/part along `axis` (default Y).
+
+    `center` may be a 2-tuple (x, z) in the side-view plane or a 3D (x, y, z) point.
+    """
+    d = float(diameter)
+    if not math.isfinite(d) or d <= 0:
+        raise ValueError("through_hole diameter must be positive")
+    if len(center) == 2:
+        c = App.Vector(float(center[0]), 0.0, float(center[1]))
+    else:
+        c = _vec(center)
+    u = _unit(_vec(axis))
+    bb = shape.BoundBox
+    span = max(bb.XLength, bb.YLength, bb.ZLength, 20.0) + 40.0
+    # Center the cutter along the part's center projection on `axis` so it always clears both walls
+    mid = App.Vector((bb.XMin + bb.XMax) * 0.5, (bb.YMin + bb.YMax) * 0.5, (bb.ZMin + bb.ZMax) * 0.5)
+    c_shifted = c + u * (mid - c).dot(u)
+    cutter = solid_cylinder(c_shifted - u * (span * 0.5), c_shifted + u * (span * 0.5), d)
+    result = cut(shape, cutter)
+    if result.isNull() or not result.isValid() or len(result.Solids) != len(shape.Solids):
+        raise ValueError("贯穿通孔导致实体失效或切断管件，请核对孔径与位置。")
+    if shape.Volume - result.Volume < 1e-4:
+        raise ValueError("贯穿通孔未切到宿主实体，请核对孔心坐标与方向。")
+    return result
+
+
 def _repaired(shape, label):
     """Bounded numerical repair: fix micro tolerances without moving surfaces or vertices."""
     from frame_shape_quality import boolean_ready

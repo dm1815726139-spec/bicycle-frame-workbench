@@ -947,6 +947,17 @@ class FrameAgentTools(NewDrawingTools):
                                           "应优先选用 optional_features 的夹环或在 cad_programs 中用 cad.wrap_collar(...) 绕管外壁同轴包覆，"
                                           "或按管外径对称偏置到管壁外侧。缺少第三维时给最少可修订假设并记入 assumptions。"
                         }
+                    holes_on_tubes=auto_details.tube_circles(self._decode(),self.plan["side"],
+                                                             members=self.plan["side"].get("members",[]),hosts=hosts)
+                    if holes_on_tubes:
+                        result["on_tube_through_holes"]={
+                            "count":len(holes_on_tubes),
+                            "items":holes_on_tubes[:16],
+                            "instruction":"以上为落在管件轮廓上的圆形候选。用户规则：管上的圆形默认按贯穿通孔建模，"
+                                          "除非原图另有剖视/端视明确限定为单壁孔或盲孔。可在 cad_programs 中用 "
+                                          "replacements[host] = cad.through_hole(existing[host], center_xz_mm, diameter_mm) "
+                                          "实际钻通，并在 assumptions 注明按贯穿通孔加工。"
+                        }
                 except Exception:
                     pass
                 result["optional_features"]=[feature_option(uid,*item) for uid,item in self.feature_items.items()]

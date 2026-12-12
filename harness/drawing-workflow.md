@@ -9,6 +9,7 @@
    - **未覆盖闭合细节与已检附件主动补建**：
      - 对工作台已在 `optional_features` 中检出的真实物理附件（如 `fitting-*` 座口夹环、走线座，`bridge-*` 后叉桥管/连接板等），**除非有明确图证证明其为非实体标注符号（如引线箭头），否则默认纳入 `include_features` 或用更贴合原图的 `cad_programs` 构造**——禁止仅因缺少第二视图的横向厚度标注就把图上明确画出的夹环、走线座或耳板整件排除。
      - 核对 `inspect_frame_details(plan_sha256='current')` 返回的 `uncovered_closed_details` 与 `conformance.detail_obligations`。
+     - **管件上的圆形默认按贯穿通孔建模**：核对 `inspect_frame_details(plan_sha256='current')` 返回的 `on_tube_through_holes`。凡落在管件轮廓上的圆形（且图纸未另以端视/剖视明确限定为盲孔或单壁孔时），**默认按贯穿该管件的通孔建模**，在 `cad_programs` 中通过 `replacements[管件名] = cad.through_hole(existing[管件名], (x, z), d)` 实际钻通（默认沿横向 Y 轴贯穿双壁），并在 `assumptions` 中注明“管上圆孔按贯穿通孔加工”。
      - **严禁穿模阻断空心管孔**：任何附着在空心头管、座管或五通上的夹环、卡箍、套筒或耳板，**绝对禁止**以 `y_offset_mm=0` 直接拉伸穿入空心管内部！包覆管件的结构应优先选用 `optional_features` 夹环，或在 `cad_programs` 中调用 `cad.wrap_collar(start, end, host_od, wall, ear_dir=..., ear_length=..., ear_height=..., ear_thickness=..., ear_bore=..., gap=...)` 绕管外壁同轴包覆；纯外贴耳板则应对称偏置到管壁外侧（`|y_offset_mm| >= R_tube + thickness/2`）。`verify_frame` 会对空心管内孔干涉执行强校验，穿模即判定不通过。
    - **禁止退化交付**：不得为消除单次报错而删除已验证成功的变截面或有效细节、退回旧草模。
    - 按 physical_markers 和投影差异回查原图，区分遮挡、简化画法与真实错件；可定位的修订后重新构建、重新回投同一处，比较前后实测。
@@ -20,9 +21,9 @@
   - 读图阶段把同一区域或同类图元的 10～24 个句柄合并到一次 `inspect_drawing(handles=[...])` 中，并在同一轮并行调用多个只读工具，把读图探索压缩在 **4～6 轮内**，不要发十几次单句柄 `inspect_drawing`。
 - **一次取全细节工作单**：
   - 调用一次 `inspect_frame_details(plan_sha256='current')` 已经同时返回全部 `source_coverage`（最多 32 条）、`methods_overview`、`optional_features`、`uncovered_closed_details` 和 `assumptions_to_review`，无需再额外分页调用 `coverage` 或 `methods(topic='overview')`；仅对 `methods_overview.drawing_candidates` 中非零且确有必要的 topic 再查一次即可。
-- **最多 2 轮构建收口**：
+- **最多 2 轮构建收口（但第 2 轮必须一次性补齐所有可建细节）**：
   - 第 1 轮 `submit_frame_choices` / `submit_frame_plan` 后直接填齐 `include_features`、`acknowledge_assumptions`、`evidence_review` 一次 `build_frame` + `verify_frame`；
-  - 若需补建变截面 `side_walls`、包覆夹环（`cad.wrap_collar`）或细节轮廓，将全部修订合并在**同一次** `submit_frame_plan` 中提交，再做第 2 次 `build_frame` + `verify_frame` 收尾，不要每改一处就重建一次。
+  - 第 2 轮修订时，**务必把变截面 `side_walls`、`uncovered_closed_details` 中的包覆夹环/耳板（`cad.wrap_collar` 或对称外贴耳板）以及 `on_tube_through_holes` 中的管上贯穿通孔（`cad.through_hole`）全部合并在同一次 `submit_frame_plan` 中提交**，再做第 2 次 `build_frame` + `verify_frame` 收尾，不要只修变截面就忽略夹环与管上圆孔。
 
 ## 判图规则（任何图纸都适用，不需要用户逐轮提醒）
 

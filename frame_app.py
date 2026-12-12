@@ -299,6 +299,7 @@ class Workbench:
             self.store={"connection":previous.pop("connection",{}),
                         "projects":{"default":dict(previous,name="原图车型库")},"current":"default"}
         self.projects=self.store["projects"]
+        self._relocate_workspace_paths()
         self.pid=self.store.get("current","default")
         if self.pid not in self.projects: self.pid="default"
         self.state=self.projects[self.pid]
@@ -328,6 +329,9 @@ class Workbench:
         self._step_after = None
         self._step_live = False
         self._step_slider_lock = False
+        self._current_mesh_path = None
+        self._current_mesh_data = None
+        self._dim_cache = {}
         self.window.title("车架工程工作台  ·  二维图纸与参数化建模")
         self.window.geometry("1490x850")
         self.window.minsize(1020,620)
@@ -514,12 +518,18 @@ class Workbench:
         button(row,"按已有车型匹配导入",lambda:self.import_files(as_new=False)).pack(side="left")
         label(panel,"车型与图纸",9,color=DIM).pack(fill="x",padx=12,pady=(6,1))
         area = tk.Frame(panel,bg=PAPER); area.pack(fill="both",expand=True,padx=6,pady=3)
-        self.tree = ttk.Treeview(area,show="tree",selectmode="browse",height=8)
+        self.tree = ttk.Treeview(area,show="tree",selectmode="extended",height=8)
         bar=ttk.Scrollbar(area,orient="vertical",command=self.tree.yview)
         self.tree.column("#0",width=170,minwidth=90,stretch=True)
         self.tree.configure(yscrollcommand=bar.set)
         bar.pack(side="right",fill="y"); self.tree.pack(fill="both",expand=True)
+        self._tree_drag_anchor=None
         self.tree.bind("<<TreeviewSelect>>",self.on_model)
+        self.tree.bind("<ButtonPress-1>",self._tree_drag_start,add="+")
+        self.tree.bind("<B1-Motion>",self._tree_drag_motion,add="+")
+        self.tree.bind("<ButtonRelease-1>",lambda _:setattr(self,"_tree_drag_anchor",None),add="+")
+        self.tree.bind("<Button-3>",self.on_tree_right_click)
+        self.tree.bind("<Delete>",lambda _:self.delete_selected_drawings())
         sep = ttk.Separator(panel); sep.pack(fill="x",padx=10,pady=6)
         row = tk.Frame(panel,bg=PAPER); row.pack(fill="x",padx=12,pady=(2,4))
         label(row,"项目会话",11,True).pack(side="left")
@@ -529,6 +539,7 @@ class Workbench:
                                  selectforeground=BLUE,fg=INK)
         self.convos.pack(fill="x",padx=10,pady=(1,8))
         self.convos.bind("<<ListboxSelect>>",self.on_chat)
+        self.convos.bind("<Button-3>",self.on_chat_right_click)
 
     def center_panel(self, panel):
         row = tk.Frame(panel,bg=PAPER); row.pack(fill="x",padx=12,pady=(12,8))
@@ -593,6 +604,10 @@ class Workbench:
         controls=tk.Frame(view,bg=PAPER); controls.pack(fill="x",pady=(6,5))
         for name in ("轴测","侧视","俯视","正视"):
             button(controls,name,lambda n=name:self.viewer.set_view(n)).pack(side="left",padx=(0,3))
+        self.dim_toggle_var=tk.BooleanVar(value=False)
+        self.dim_toggle=ttk.Checkbutton(controls,text="显示尺寸标注",variable=self.dim_toggle_var,
+                                        command=self.toggle_dimensions)
+        self.dim_toggle.pack(side="left",padx=(10,0))
         self.part=ttk.Combobox(controls,state="readonly",width=13)
         self.part.pack(side="right")
         self.part.bind("<<ComboboxSelected>>",self.part_change)
@@ -893,6 +908,238 @@ class Workbench:
         else:
             self.active=None
             self.refresh_model()
+
+    def _relocate_workspace_paths(self):
+        """Remap stored workbench_state paths automatically if the project folder was moved/renamed."""
+        marker = "workbench_state"
+        changed = False
+        conn = self.store.get("connection")
+        if isinstance(conn, dict):
+            ref = conn.get("reference_dir")
+            if isinstance(ref, str) and ref and not Path(ref).is_dir() and (self.root / "harness").is_dir():
+                conn["reference_dir"] = str(self.root)
+                changed = True
+        for proj in self.projects.values():
+            if not isinstance(proj, dict):
+                continue
+            for obj in (proj.get("imported") or {}).values():
+                if not isinstance(obj, dict):
+                    continue
+                for key in ("path", "dxf"):
+                    val = obj.get(key)
+                    if not isinstance(val, str) or not val or Path(val).is_file():
+                        continue
+                    norm = val.replace("/", "\\")
+                    idx = norm.lower().find("\\" + marker + "\\")
+                    if idx >= 0:
+                        candidate = self.home / norm[idx + len(marker) + 2:]
+                        if candidate.is_file():
+                            obj[key] = str(candidate)
+                            changed = True
+        if changed:
+            try:
+                write(self.home / "workspace.json", self.store)
+            except OSError:
+                pass
+
+    def _safe_rmtree_in_home(self, path):
+        try:
+            resolved = Path(path).resolve()
+            home_resolved = self.home.resolve()
+            if home_resolved in resolved.parents and resolved.exists():
+                shutil.rmtree(resolved, ignore_errors=True)
+        except OSError:
+            pass
+
+    def _visible_tree_iids(self):
+        out = []
+        def walk(parent=""):
+            for iid in self.tree.get_children(parent):
+                out.append(iid)
+                if self.tree.item(iid, "open"):
+                    walk(iid)
+        walk()
+        return out
+
+    def _tree_drag_start(self, event):
+        iid = self.tree.identify_row(event.y)
+        self._tree_drag_anchor = iid if iid and iid != "@unbound" else None
+
+    def _tree_drag_motion(self, event):
+        if not self._tree_drag_anchor:
+            return
+        cur = self.tree.identify_row(event.y)
+        if not cur or cur == "@unbound":
+            return
+        order = self._visible_tree_iids()
+        if self._tree_drag_anchor not in order or cur not in order:
+            return
+        i0, i1 = order.index(self._tree_drag_anchor), order.index(cur)
+        lo, hi = (i0, i1) if i0 <= i1 else (i1, i0)
+        span = [iid for iid in order[lo:hi + 1] if iid != "@unbound"]
+        if span:
+            self.tree.selection_set(span)
+
+    def _confirm_delete(self, title, message):
+        if self.store.get("skip_delete_confirm"):
+            return True
+        dlg = tk.Toplevel(self.window)
+        dlg.title(title)
+        dlg.configure(bg=PAPER)
+        dlg.resizable(False, False)
+        dlg.transient(self.window)
+        result = {"ok": False}
+        skip_var = tk.BooleanVar(value=False)
+        tk.Label(dlg, text=message, bg=PAPER, fg=INK, font=(FONT, 10), justify="left",
+                 wraplength=380, padx=18, pady=14).pack(fill="x")
+        ttk.Checkbutton(dlg, text="已知风险，以后无须再提醒", variable=skip_var).pack(anchor="w", padx=18, pady=(0, 10))
+        row = tk.Frame(dlg, bg=PAPER)
+        row.pack(fill="x", padx=16, pady=(0, 14))
+        def on_ok():
+            result["ok"] = True
+            if skip_var.get():
+                self.store["skip_delete_confirm"] = True
+                self.persist()
+            dlg.destroy()
+        def on_cancel():
+            dlg.destroy()
+        button(row, "确定删除", on_ok, True).pack(side="right")
+        button(row, "取消", on_cancel).pack(side="right", padx=(0, 8))
+        dlg.protocol("WM_DELETE_WINDOW", on_cancel)
+        dlg.bind("<Escape>", lambda _: on_cancel())
+        dlg.update_idletasks()
+        x = self.window.winfo_rootx() + (self.window.winfo_width() - dlg.winfo_width()) // 2
+        y = self.window.winfo_rooty() + (self.window.winfo_height() - dlg.winfo_height()) // 2
+        dlg.geometry(f"+{max(0, x)}+{max(0, y)}")
+        dlg.grab_set()
+        self.window.wait_window(dlg)
+        return result["ok"]
+
+    def on_tree_right_click(self, event):
+        iid = self.tree.identify_row(event.y)
+        if not iid or iid == "@unbound":
+            return
+        selected = list(self.tree.selection())
+        if iid not in selected:
+            self.tree.selection_set(iid)
+            self.tree.focus(iid)
+            selected = [iid]
+        import_targets = [x for x in selected if x in self.unknown]
+        model_targets = [x for x in selected if x in self.models and self.pid != "default"]
+        menu = tk.Menu(self.window, tearoff=0, font=(FONT, 9))
+        if import_targets:
+            lbl = f"删除选中的 {len(import_targets)} 个导入图纸" if len(import_targets) > 1 else "删除导入的图纸"
+            menu.add_command(label=lbl, command=lambda ts=import_targets: self.delete_imported_drawings(ts))
+        if model_targets:
+            lbl = f"从当前项目移除选中的 {len(model_targets)} 个车型" if len(model_targets) > 1 else "从当前项目移除车型"
+            menu.add_command(label=lbl, command=lambda ts=model_targets: self.remove_project_models(ts))
+        if not import_targets and not model_targets:
+            return
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+
+    def delete_selected_drawings(self):
+        targets = [x for x in self.tree.selection() if x in self.unknown]
+        if targets:
+            self.delete_imported_drawings(targets)
+
+    def delete_imported_drawings(self, uids):
+        targets = [uid for uid in uids if uid in self.unknown]
+        if not targets:
+            return
+        running = []
+        for task in getattr(self._task_manager, "active", {}).values():
+            if task.key[0] == self.pid and task.key[1] in targets:
+                running.append(task.key[1])
+        if running:
+            messagebox.showwarning("删除图纸", "所选图纸中有正在运行的建模任务，请先点击停止后再删除。", parent=self.window)
+            return
+        names = [Path(self.unknown[uid].get("path", uid)).name for uid in targets]
+        if len(names) == 1:
+            msg = f"确定删除导入的图纸「{names[0]}」及其所有会话和已生成模型吗？\n此操作不可恢复。"
+        else:
+            preview = "、".join(names[:4]) + (f" 等共 {len(names)} 项" if len(names) > 4 else f"（共 {len(names)} 项）")
+            msg = f"确定批量删除以下导入图纸及其所有会话和已生成模型吗？\n{preview}\n此操作不可恢复。"
+        if not self._confirm_delete("确认删除", msg):
+            return
+        for uid in targets:
+            raw_key = uid.removeprefix("drawing_")
+            chats = self.state.get("chats", {}).pop(uid, [])
+            for chat in chats:
+                cid = chat.get("id")
+                if cid:
+                    self._safe_rmtree_in_home(self.chat_output(self.pid, cid).parent)
+            self.state.get("imported", {}).pop(raw_key, None)
+            self.state.get("last_chat", {}).pop(uid, None)
+            self.state.get("logs", {}).pop(uid, None)
+            self._safe_rmtree_in_home(self.home / "drawings" / raw_key)
+            if self.active == uid:
+                self.active = None
+                self.mesh_stamp = None
+        self._dim_cache.clear()
+        self.persist()
+        self.load_catalog()
+        self.status.set(f"已删除 {len(targets)} 个导入图纸")
+
+    def remove_project_models(self, mids):
+        if self.pid == "default":
+            return
+        models = self.state.get("models", [])
+        targets = [m for m in mids if m in models]
+        if not targets:
+            return
+        msg = (f"确定从当前项目移除车型「{self.models[targets[0]].get('name', targets[0])}」吗？"
+               if len(targets) == 1 else f"确定从当前项目批量移除选中的 {len(targets)} 个车型吗？")
+        if not self._confirm_delete("移除车型", msg):
+            return
+        for mid in targets:
+            models.remove(mid)
+            if self.active == mid:
+                self.active = None
+                self.mesh_stamp = None
+        self.persist()
+        self.load_catalog()
+
+    def on_chat_right_click(self, event):
+        idx = self.convos.nearest(event.y)
+        chats = self.chats()
+        if idx < 0 or idx >= len(chats):
+            return
+        self.convos.selection_clear(0, "end")
+        self.convos.selection_set(idx)
+        self.on_chat()
+        menu = tk.Menu(self.window, tearoff=0, font=(FONT, 9))
+        menu.add_command(label="删除此会话", command=lambda i=idx: self.delete_chat_at(i))
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+
+    def delete_chat_at(self, idx):
+        chats = self.chats()
+        if idx < 0 or idx >= len(chats):
+            return
+        chat = chats[idx]
+        cid = chat.get("id")
+        for task in getattr(self._task_manager, "active", {}).values():
+            if task.key == (self.pid, self.active, cid):
+                messagebox.showwarning("删除会话", "该会话当前正在运行任务，请先停止后再删除。", parent=self.window)
+                return
+        title = chat.get("title") or "建模会话"
+        if not self._confirm_delete("确认删除", f"确定删除会话「{title}」及其对应的模型文件吗？"):
+            return
+        chats.pop(idx)
+        if cid:
+            self._safe_rmtree_in_home(self.chat_output(self.pid, cid).parent)
+        if not chats:
+            chats.append(self.blank_chat())
+        next_idx = min(idx, len(chats) - 1)
+        self.state["last_chat"][self.active] = chats[next_idx]["id"]
+        self.mesh_stamp = None
+        self.persist()
+        self.refresh_chats(next_idx)
 
     def on_model(self, _event=None):
         selection=self.tree.selection()
@@ -1249,6 +1496,59 @@ class Workbench:
         self.stop_step_playback()
         self.apply_build_step(idx,preserve_camera=True,highlight=True)
 
+    def _resolve_dxf_for_dimensions(self):
+        if self.active in self.unknown:
+            asset=self.unknown[self.active]
+            for key in ("dxf","path"):
+                raw=asset.get(key)
+                if raw and str(raw).lower().endswith(".dxf") and Path(raw).is_file():
+                    return Path(raw)
+        decoded=self.decoded_path()
+        if decoded and Path(decoded).is_file():
+            return Path(decoded)
+        return None
+
+    def refresh_dimensions(self):
+        show=bool(self.dim_toggle_var.get())
+        self.viewer.set_show_dimensions(show)
+        if not show:
+            if self.viewer.names:
+                self.view_info.configure(text=f"{len(self.viewer.names)} 个部件    ·    左键旋转  ·  滚轮缩放  ·  右键平移")
+            return
+        mesh_path=self._current_mesh_path
+        mesh_data=self._current_mesh_data
+        if not mesh_data:
+            self.viewer.set_dimensions([])
+            return
+        cache_key=(str(mesh_path), self.mesh_stamp, self.active)
+        dims=self._dim_cache.get(cache_key)
+        if dims is None:
+            from frame_dimensions_3d import extract_dimensions
+            folder=Path(mesh_path).parent if mesh_path else None
+            validation=read(folder/"validation.json",None) if folder else None
+            params=read(folder/"parameters.json",None) if folder else None
+            if params is None and self.active in self.models:
+                params=self.params_for(self.active)
+            dxf_path=self._resolve_dxf_for_dimensions()
+            try:
+                dims=extract_dimensions(mesh_data,validation=validation,params=params,dxf_path=dxf_path)
+            except Exception:
+                dims=[]
+            if len(self._dim_cache)>=16:
+                self._dim_cache.clear()
+            self._dim_cache[cache_key]=dims
+        self.viewer.set_dimensions(dims)
+        self.viewer.set_show_dimensions(True)
+        n_match=sum(1 for d in dims if d.get("status")=="match")
+        n_mis=sum(1 for d in dims if d.get("status")=="mismatch")
+        n_unc=sum(1 for d in dims if d.get("status")=="uncertain")
+        self.view_info.configure(
+            text=f"{len(self.viewer.names)} 个部件 · 实测标注 {len(dims)} 项（蓝一致 {n_match} / 红超差 {n_mis} / 黄未注待核 {n_unc}） · 左键旋转 · 滚轮缩放 · 右键平移"
+        )
+
+    def toggle_dimensions(self):
+        self.refresh_dimensions()
+
     def show_mesh(self,mesh,identity):
         stamp=(str(mesh),mesh.stat().st_mtime_ns) if mesh and mesh.is_file() else (identity,None)
         if self.mesh_stamp==stamp and not self._step_live: return
@@ -1260,10 +1560,13 @@ class Workbench:
             mesh_data=None
             self.viewer.load(None,"无法读取三维网格")
         self.mesh_stamp=stamp
+        self._current_mesh_path=mesh
+        self._current_mesh_data=mesh_data
         self.load_build_steps(mesh,mesh_data)
         self.part["values"]=["全部部件"]+self.viewer.names
         self.part.current(0)
         self.view_info.configure(text=f"{len(self.viewer.names)} 个部件    ·    左键旋转  ·  滚轮缩放  ·  右键平移")
+        self.refresh_dimensions()
 
     def part_change(self, _event=None):
         self.viewer.selected=self.part.current()-1

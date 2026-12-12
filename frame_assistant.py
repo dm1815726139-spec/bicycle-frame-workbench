@@ -356,11 +356,12 @@ def _projection_followup(audit):
             locations.append(f"{label} {row['id']}（X {loc[0]:g}、Z {loc[1]:g} mm，"
                              f"{'、'.join(refs[:4] or row.get('parts',[])[:3]) or '已配准侧视'}）")
         if locations:
-            has_closed=any(r.get("geometry")=="closed_source_contour" for r in findings[:5])
-            closed_hint=(" 发现侧视原图存在未建的闭合轮廓（如座口夹紧耳板、凸台或支架），请核对 "
-                         "inspect_frame_details(plan_sha256='current') 返回的 uncovered_closed_details，"
-                         "结合孔轴和宿主管径，用 profile_extrusions（支持 placement:{thickness_mm,y_offset_mm,reason}）"
-                         "或 cad_programs 补建确属真实局部件的结构（缺少横向厚度时取最少可修订假设并写入 assumptions）。"
+            has_closed=any(r.get("geometry")=="closed_source_contour" for r in findings[:6])
+            closed_hint=(" 发现侧视原图存在未建的闭合轮廓（如座口夹紧耳板/夹环、凸台或支架）及/或管上圆孔，请核对 "
+                         "inspect_frame_details(plan_sha256='current') 返回的 uncovered_closed_details 与 on_tube_through_holes："
+                         "（1）与空心管重叠的夹环/套筒用 optional_features 或 cad.wrap_collar(...) 绕管外壁同轴包覆（严禁 y=0 穿模），"
+                         "外贴耳板对称偏置到管壁外侧；（2）管件上的圆形默认用 cad.through_hole(existing[管件名], (x, z), d) 钻成贯穿通孔。"
+                         "请将上述所有未建细节合并在同一次 submit_frame_plan(base_plan_sha256='current', cad_programs=[...]) 中实际补建并 verify_frame。"
                          if has_closed else "")
             return ("请沿本图回投差异定位原图和 STEP："+"；".join(locations)+"。"
                     "用 inspect_frame_details(family=projection) 分页查看图元与实测。独立视图须按该项 plane 的局部平面核对。"
@@ -488,8 +489,15 @@ def harness_turn(prompt, directory, binding, settings, key, post, stop, *, conte
             answer=_harness_attempt(prompt,directory,binding,provider,observe,stop,context,malformed_resume)
             context = {k: v for k, v in context.items() if k != "images"}
             elapsed=time.monotonic()-turn_started
-            has_verified=bool(received.get("verified",{}).get("verified",{}).get("valid"))
-            within_budget=(not has_verified) or elapsed<330
+            ver_rec=received.get("verified",{})
+            has_verified=bool(ver_rec.get("verified",{}).get("valid"))
+            # Even if Turn 1 took > 5.5 min, still allow 1 targeted detail-completion pass when
+            # projection_review still flags unbuilt closed contours (e.g., seat-clamp ear/collar)
+            # or missing/mismatch details.
+            pr_findings=(ver_rec.get("detail_audit",{}).get("projection_review") or {}).get("findings") or []
+            has_unbuilt_closed=any(r.get("geometry")=="closed_source_contour" for r in pr_findings[:6])
+            need_detail_pass=(len(detail_requests)==0 and has_unbuilt_closed and elapsed<780)
+            within_budget=(not has_verified) or elapsed<330 or need_detail_pass
             if (len(detail_requests)<2 and within_budget and binding and context.get("detail_workflow")=="build_and_audit"
                     and agent_led_context(context) and not stop.is_set()):
                 next_request=_detail_followup(answer,received)

@@ -250,3 +250,96 @@ def candidates(path, side, known=(), thickness_mm=3.0, limits=(6.0, 60.0), hosts
                                   "reason": "横向板厚图为未注，暂按最小假设；装配位置须结合端视或孔轴核对。"}
         found.append(entry)
     return found
+
+
+def _dist_point_to_polyline(pt, poly):
+    best = float("inf")
+    px, pz = pt
+    for a, b in zip(poly, poly[1:]):
+        ax, az = float(a[0]), float(a[1])
+        bx, bz = float(b[0]), float(b[1])
+        dx, dz = bx - ax, bz - az
+        l2 = dx * dx + dz * dz
+        t = 0.0 if l2 < 1e-12 else max(0.0, min(1.0, ((px - ax) * dx + (pz - az) * dz) / l2))
+        d = math.hypot(px - (ax + t * dx), pz - (az + t * dz))
+        if d < best:
+            best = d
+    return best
+
+
+def tube_circles(path, side, members=(), hosts=(), dia_limits=(2.0, 24.0)):
+    """Find visible CIRCLE entities on the side view that lie on frame tubes as through-hole candidates."""
+    scale = float(side.get("drawing_unit_to_mm") or 1.0)
+    ox, oz = side.get("origin_drawing_xy") or (0.0, 0.0)
+    x_sign = float(side.get("x_sign") or 1.0)
+    lo_d, hi_d = dia_limits
+    _, rows = drawing_snapshot(path)
+
+    # Collect tube centerlines & half-heights in model XZ mm
+    tubes = []
+    for name, p0, p1, od in hosts:
+        if name == "Bottom bracket":
+            continue
+        tubes.append(([name], [p0, p1], float(od) * 0.5))
+    for i, m in enumerate(members, 1):
+        pts = m.get("path") or []
+        if len(pts) < 2:
+            continue
+        h = float(m.get("height_mm") or m.get("diameter_mm") or m.get("width_mm") or 22.0)
+        base = f"{i:02d} {m.get('name', m.get('role', 'tube'))}"
+        is_stay = m.get("role") in ("chainstay", "seatstay")
+        names = [f"{base} L", f"{base} R"] if is_stay else [base]
+        tubes.append((names, pts, h * 0.5))
+
+    lm = side.get("landmarks") or {}
+    skip_pts = []
+    for k in ("bb", "rear_axle"):
+        if lm.get(k):
+            skip_pts.append((float(lm[k][0]), float(lm[k][1])))
+
+    found = []
+    seen = set()
+    for row in rows:
+        if row.get("type") != "CIRCLE":
+            continue
+        style = " ".join(str(row.get(k, "")) for k in ("layer", "effective_layer", "linetype", "effective_linetype")).upper()
+        if any(tag in style for tag in ("CENTER", "CENTRE", "AXIS", "DIM")):
+            continue
+        c_xy = row.get("center_xy")
+        if not c_xy or len(c_xy) < 2:
+            continue
+        b = row.get("bounds_xy")
+        r_raw = row.get("radius")
+        if r_raw is None and b and len(b) >= 4:
+            r_raw = 0.5 * max(abs(float(b[2]) - float(b[0])), abs(float(b[3]) - float(b[1])))
+        if not r_raw or r_raw <= 0:
+            continue
+        dia_mm = 2.0 * float(r_raw) * scale
+        if not (lo_d <= dia_mm <= hi_d):
+            continue
+        mx = (float(c_xy[0]) - float(ox)) * x_sign * scale
+        mz = (float(c_xy[1]) - float(oz)) * scale
+        # Skip BB bore and rear axle bore
+        if any(math.hypot(mx - sx, mz - sz) < 5.0 for sx, sz in skip_pts):
+            continue
+        best_tube = None
+        best_dist = float("inf")
+        for tname, poly, half_h in tubes:
+            d = _dist_point_to_polyline((mx, mz), poly)
+            if d <= half_h + 2.5 and d < best_dist:
+                best_dist = d
+                best_tube = tname
+        if not best_tube:
+            continue
+        key = (tuple(best_tube), round(mx, 1), round(mz, 1), round(dia_mm, 1))
+        if key in seen:
+            continue
+        seen.add(key)
+        found.append({
+            "handle": row.get("handle"),
+            "host": best_tube[0] if len(best_tube) == 1 else best_tube,
+            "center_xz_mm": [round(mx, 3), round(mz, 3)],
+            "diameter_mm": round(dia_mm, 3),
+            "default_rule": "管件上的圆形默认按沿 Y 轴贯穿通孔建模（cad.through_hole）。",
+        })
+    return found
